@@ -1,0 +1,170 @@
+import {
+  signInWithPopup,
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  type User,
+} from 'firebase/auth';
+import { auth, ensureUserProfile } from './firebaseClient';
+
+export const SCOPES = ['https://www.googleapis.com/auth/drive.file'];
+
+const provider = new GoogleAuthProvider();
+for (const scope of SCOPES) {
+  provider.addScope(scope);
+}
+
+let isSigningIn = false;
+// Strictly in-memory OAuth access token cache (never persisted to localStorage/sessionStorage)
+let cachedAccessToken: string | null = null;
+
+export function initGoogleDriveAuth(
+  onAuthChange: (user: User | null, hasDriveToken: boolean) => void
+) {
+  return onAuthStateChanged(auth, (user: User | null) => {
+    if (user) {
+      void ensureUserProfile(user).catch((err) => {
+        console.error('Error sincronizando perfil de usuario:', err);
+      });
+      if (cachedAccessToken) {
+        onAuthChange(user, true);
+      } else if (!isSigningIn) {
+        cachedAccessToken = null;
+        onAuthChange(user, false);
+      }
+    } else {
+      cachedAccessToken = null;
+      onAuthChange(null, false);
+    }
+  });
+}
+
+export async function signInWithGoogleDrive(): Promise<{
+  user: User;
+  accessToken: string;
+}> {
+  try {
+    isSigningIn = true;
+    const result = await signInWithPopup(auth, provider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    if (!credential?.accessToken) {
+      throw new Error('No se pudo obtener el token de acceso para Google Drive.');
+    }
+    cachedAccessToken = credential.accessToken;
+    await ensureUserProfile(result.user);
+    return { user: result.user, accessToken: cachedAccessToken };
+  } finally {
+    isSigningIn = false;
+  }
+}
+
+export function getCachedDriveToken(): string | null {
+  return cachedAccessToken;
+}
+
+export async function signOutGoogleDrive(): Promise<void> {
+  await auth.signOut();
+  cachedAccessToken = null;
+}
+
+export interface DriveUploadResult {
+  id: string;
+  name: string;
+  mimeType: string;
+  webViewLink: string;
+}
+
+export async function uploadPdfToGoogleDrive(
+  accessToken: string,
+  fileName: string,
+  pdfBlob: Blob
+): Promise<DriveUploadResult> {
+  const safeName = fileName.toLowerCase().endsWith('.pdf') ? fileName : `${fileName}.pdf`;
+  const metadata = {
+    name: safeName,
+    mimeType: 'application/pdf',
+    description: 'NVMe Alignment & Geometry Optimizer — Ficha técnica y cheat sheet Linux',
+  };
+
+  const form = new FormData();
+  form.append(
+    'metadata',
+    new Blob([JSON.stringify(metadata)], { type: 'application/json; charset=UTF-8' })
+  );
+  form.append('file', pdfBlob, safeName);
+
+  const res = await fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,webViewLink',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: form,
+    }
+  );
+
+  if (!res.ok) {
+    const errBody = await res.text().catch(() => '');
+    if (res.status === 401) {
+      cachedAccessToken = null;
+      throw new Error('La sesión de Google Drive ha expirado. Vuelve a iniciar sesión con Google.');
+    }
+    throw new Error(`Error al subir el PDF a Google Drive (${res.status}): ${errBody || res.statusText}`);
+  }
+
+  const data = await res.json();
+  return {
+    id: data.id,
+    name: data.name,
+    mimeType: data.mimeType,
+    webViewLink: data.webViewLink || `https://drive.google.com/file/d/${data.id}/view`,
+  };
+}
+
+export async function createGoogleDocCheatSheet(
+  accessToken: string,
+  docTitle: string,
+  htmlContent: string
+): Promise<DriveUploadResult> {
+  const cleanTitle = docTitle.replace(/\.pdf$/i, '').trim() || 'NVMe Alignment Cheat Sheet';
+  const metadata = {
+    name: cleanTitle,
+    mimeType: 'application/vnd.google-apps.document',
+    description: 'NVMe Alignment & Geometry Optimizer — Cheat Sheet técnico Linux',
+  };
+
+  const form = new FormData();
+  form.append(
+    'metadata',
+    new Blob([JSON.stringify(metadata)], { type: 'application/json; charset=UTF-8' })
+  );
+  form.append('file', new Blob([htmlContent], { type: 'text/html; charset=UTF-8' }));
+
+  const res = await fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,webViewLink',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: form,
+    }
+  );
+
+  if (!res.ok) {
+    const errBody = await res.text().catch(() => '');
+    if (res.status === 401) {
+      cachedAccessToken = null;
+      throw new Error('La sesión de Google Drive ha expirado. Vuelve a iniciar sesión con Google.');
+    }
+    throw new Error(`Error al crear el Google Doc (${res.status}): ${errBody || res.statusText}`);
+  }
+
+  const data = await res.json();
+  return {
+    id: data.id,
+    name: data.name,
+    mimeType: data.mimeType,
+    webViewLink: data.webViewLink || `https://docs.google.com/document/d/${data.id}/edit`,
+  };
+}

@@ -1,0 +1,284 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated user profile storing display name and verified email (strictly owner-readable).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "email", "createdAt", "updatedAt"]
+    },
+    "SavedOptimizationDoc": {
+      "title": "SavedOptimizationDoc",
+      "description": "Cloud-synced NVMe alignment and geometry optimization snapshot owned by a user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "modelName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "devicePath": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "lbaSize": {
+          "type": "number",
+          "enum": [512, 4096]
+        },
+        "filesystem": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 16,
+          "enum": ["xfs", "ext4", "btrfs", "f2fs", "zfs"]
+        },
+        "opPercent": {
+          "type": "number"
+        },
+        "masterAlignmentMiB": {
+          "type": "number"
+        },
+        "nandType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20
+        },
+        "controller": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "eraseBlockMiB": {
+          "type": "number"
+        },
+        "pageSizeKiB": {
+          "type": "number"
+        },
+        "nandChannels": {
+          "type": "number"
+        },
+        "planesPerDie": {
+          "type": "number"
+        },
+        "supports4Kn": {
+          "type": "boolean"
+        },
+        "hasDram": {
+          "type": "boolean"
+        },
+        "tbw": {
+          "type": "number"
+        },
+        "nominalCapacityGB": {
+          "type": "number"
+        },
+        "exactTotalSectors": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "stackSummary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "partitionCount": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "modelName",
+        "devicePath",
+        "lbaSize",
+        "filesystem",
+        "opPercent",
+        "masterAlignmentMiB",
+        "nandType",
+        "controller",
+        "eraseBlockMiB",
+        "pageSizeKiB",
+        "nandChannels",
+        "planesPerDie",
+        "supports4Kn",
+        "hasDram",
+        "tbw",
+        "nominalCapacityGB",
+        "exactTotalSectors",
+        "stackSummary",
+        "partitionCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "BenchmarkRunDoc": {
+      "title": "BenchmarkRunDoc",
+      "description": "Simulated fio or iozone 4Kn vs 512e I/O benchmark result saved by a user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "modelName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "tool": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 16,
+          "enum": ["fio", "iozone"]
+        },
+        "profileId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "profileLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "iops4Kn": {
+          "type": "number"
+        },
+        "iops512e": {
+          "type": "number"
+        },
+        "throughput4KnMBs": {
+          "type": "number"
+        },
+        "throughput512eMBs": {
+          "type": "number"
+        },
+        "latency4KnUs": {
+          "type": "number"
+        },
+        "latency512eUs": {
+          "type": "number"
+        },
+        "waf4Kn": {
+          "type": "number"
+        },
+        "waf512e": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "modelName",
+        "tool",
+        "profileId",
+        "profileLabel",
+        "iops4Kn",
+        "iops512e",
+        "throughput4KnMBs",
+        "throughput512eMBs",
+        "latency4KnUs",
+        "latency512eUs",
+        "waf4Kn",
+        "waf512e",
+        "createdAt"
+      ]
+    },
+    "ChatMessageDoc": {
+      "title": "ChatMessageDoc",
+      "description": "Multi-turn Gemini Linux NVMe architect chat message persisted per user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 16,
+          "enum": ["user", "model"]
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8000
+        },
+        "modelContext": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "role", "text", "modelContext", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user account profile isolated per authenticated UID."
+    },
+    "/users/{userId}/optimizations/{optId}": {
+      "schema": { "$ref": "#/entities/SavedOptimizationDoc" },
+      "description": "User's cloud-synced NVMe geometry optimization snapshots."
+    },
+    "/users/{userId}/benchmarks/{benchId}": {
+      "schema": { "$ref": "#/entities/BenchmarkRunDoc" },
+      "description": "User's saved fio and iozone 4Kn vs 512e simulated benchmark runs."
+    },
+    "/users/{userId}/chatMessages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessageDoc" },
+      "description": "User's multi-turn Gemini NVMe architect chatbot history."
+    }
+  }
+}
