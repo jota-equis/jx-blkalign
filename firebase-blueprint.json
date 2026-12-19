@@ -261,6 +261,165 @@
         }
       },
       "required": ["ownerId", "role", "text", "modelContext", "createdAt"]
+    },
+    "SsdCatalogDoc": {
+      "title": "SsdCatalogDoc",
+      "description": "Shared public SSD hardware specification catalog populated from verified web lookups for instant cross-user autocomplete (zero PII).",
+      "type": "object",
+      "properties": {
+        "visibility": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 16,
+          "enum": ["public"]
+        },
+        "contributedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "modelName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 140
+        },
+        "searchName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 140
+        },
+        "controller": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "controllerStatus": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 16,
+          "enum": ["verified", "estimated"]
+        },
+        "nandChannels": {
+          "type": "number"
+        },
+        "nandType": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 20,
+          "enum": ["SLC", "MLC", "TLC", "QLC", "Desconocido"]
+        },
+        "nandVendor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "nandLayers": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "dieDensityGb": {
+          "type": "number"
+        },
+        "supports4Kn": {
+          "type": "boolean"
+        },
+        "supports4KnStatus": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 16,
+          "enum": ["verified", "estimated"]
+        },
+        "pageSizeKiB": {
+          "type": "number"
+        },
+        "planesPerDie": {
+          "type": "number"
+        },
+        "eraseBlockMiB": {
+          "type": "number"
+        },
+        "hasDram": {
+          "type": "boolean"
+        },
+        "dramSizeMB": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "tbw": {
+          "type": "number"
+        },
+        "nominalCapacityGB": {
+          "type": "number"
+        },
+        "defaultTotalSectors512": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "interfaceSpec": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "wafExpectation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "sourceTitle": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "sourceUri": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "analysisCount": {
+          "type": "number",
+          "description": "Anonymous aggregate counter of how many times this SSD model has been analyzed across sessions (zero PII)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "visibility",
+        "contributedByUid",
+        "modelName",
+        "searchName",
+        "controller",
+        "controllerStatus",
+        "nandChannels",
+        "nandType",
+        "nandVendor",
+        "nandLayers",
+        "dieDensityGb",
+        "supports4Kn",
+        "supports4KnStatus",
+        "pageSizeKiB",
+        "planesPerDie",
+        "eraseBlockMiB",
+        "hasDram",
+        "dramSizeMB",
+        "tbw",
+        "nominalCapacityGB",
+        "defaultTotalSectors512",
+        "interfaceSpec",
+        "wafExpectation",
+        "sourceTitle",
+        "sourceUri",
+        "analysisCount",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -279,6 +438,10 @@
     "/users/{userId}/chatMessages/{messageId}": {
       "schema": { "$ref": "#/entities/ChatMessageDoc" },
       "description": "User's multi-turn Gemini NVMe architect chatbot history."
+    },
+    "/ssdCatalog/{ssdId}": {
+      "schema": { "$ref": "#/entities/SsdCatalogDoc" },
+      "description": "Shared public SSD hardware specification catalog for cross-user search and autocomplete."
     }
   }
 }

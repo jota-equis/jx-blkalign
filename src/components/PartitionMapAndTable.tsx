@@ -1,11 +1,28 @@
 import React, { useState } from 'react';
-import { AlertCircle, Check } from 'lucide-react';
-import type { GeometryCalculationResult, OptimizerConfig } from '../types/nvme';
+import {
+  AlertCircle,
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  FlaskConical,
+  ShieldAlert,
+  ShieldCheck,
+  Wrench,
+} from 'lucide-react';
+import type {
+  CalculatedPartition,
+  GeometryCalculationResult,
+  NandValidationStatus,
+  OptimizerConfig,
+  SsdHardwareProfile,
+} from '../types/nvme';
 import { formatNumber } from '../lib/geometryEngine';
 
 interface PartitionMapAndTableProps {
   config: OptimizerConfig;
+  profile: SsdHardwareProfile;
   calc: GeometryCalculationResult;
+  onChangeConfig: (next: OptimizerConfig) => void;
 }
 
 const SEGMENT_COLORS = [
@@ -26,12 +43,72 @@ interface InspectedSegment {
   offsetMiB: number;
   sizeText: string;
   detail: string;
+  partition?: CalculatedPartition;
 }
 
-export function PartitionMapAndTable({ config, calc }: PartitionMapAndTableProps) {
+export function PartitionMapAndTable({
+  config,
+  profile,
+  calc,
+  onChangeConfig,
+}: PartitionMapAndTableProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
   const totalNum = Math.max(1, Number(calc.totalSectors));
+  const validation = calc.nandValidation;
+  const eraseBlockMiB = Math.max(1, Math.round(validation.eraseBlockBytes / (1024 * 1024)));
+
+  const handleAutoAlignAll = () => {
+    const cleanedPartitions = config.partitions.map((p) => ({
+      ...p,
+      customStartSector: '',
+    }));
+
+    // Also reset stacked layer offset overrides if stacked payload misalignment was detected
+    const hasStackIssue = validation.violations.some((v) => v.boundaryType === 'stacked_layer');
+    const nextTuning =
+      hasStackIssue && config.tuning
+        ? {
+            ...config.tuning,
+            paramValues: {
+              ...config.tuning.paramValues,
+              raid_data_offset: String(calc.layers.masterAlignmentMiB),
+              lvm_dataalignment: String(calc.layers.lvmDataAlignmentKiB),
+              luks_align_payload: String(calc.layers.luksPayloadAlignSectors512),
+            },
+          }
+        : config.tuning;
+
+    onChangeConfig({
+      ...config,
+      partitions: cleanedPartitions,
+      tuning: nextTuning,
+    });
+  };
+
+  const handleFixSinglePartition = (partitionId: string) => {
+    onChangeConfig({
+      ...config,
+      partitions: config.partitions.map((p) =>
+        p.id === partitionId ? { ...p, customStartSector: '' } : p
+      ),
+    });
+  };
+
+  const handleSimulateMisalignment = () => {
+    if (config.partitions.length === 0) return;
+    // Classic real-world fdisk/parted 1 MiB offset (2048 sectors @ 512 B or 256 sectors @ 4Kn) + 1 sector offset on p2 if present
+    // On a 4/8/16 MiB Erase Block SSD, 1 MiB slices right through Erase Block #0!
+    const misalignSector = config.lbaSize === 4096 ? '257' : '2049'; // 1 MiB + 1 LBA -> cuts 4K cell, NAND page AND Erase Block!
+    const firstId = config.partitions[0].id;
+    onChangeConfig({
+      ...config,
+      partitions: config.partitions.map((p) =>
+        p.id === firstId ? { ...p, customStartSector: misalignSector } : p
+      ),
+    });
+    setSelectedId(firstId);
+  };
 
   // Build proportional visual segments with minimum readable width
   const gptStart = '0';
@@ -60,8 +137,15 @@ export function PartitionMapAndTable({ config, calc }: PartitionMapAndTableProps
       startSector: p.startSector,
       endSector: p.endSector,
       offsetMiB: p.offsetMiB,
-      sizeText: p.sizeGiB >= 1 ? `${p.sizeGiB.toFixed(2)} GiB (${formatNumber(p.sizeMiB)} MiB)` : `${formatNumber(p.sizeMiB)} MiB`,
-      detail: `${formatNumber(p.alignmentUnits)} × A exactos · Código GPT ${p.typeCode} · Nodo ${p.deviceNodeSuffix}`,
+      sizeText:
+        p.sizeGiB >= 1
+          ? `${p.sizeGiB.toFixed(2)} GiB (${formatNumber(p.sizeMiB)} MiB)`
+          : `${formatNumber(p.sizeMiB)} MiB`,
+      detail:
+        p.nandAudit.status === 'critical'
+          ? `ALERTA NAND: ${p.nandAudit.issues[0]?.title || 'Frontera crítica interrumpida'} · Nodo ${p.deviceNodeSuffix}`
+          : `${formatNumber(p.alignmentUnits)} × A exactos · Código GPT ${p.typeCode} · Nodo ${p.deviceNodeSuffix}`,
+      partition: p,
     });
   }
 
@@ -99,6 +183,33 @@ export function PartitionMapAndTable({ config, calc }: PartitionMapAndTableProps
     (selectedId && segmentDetails.get(selectedId)) ||
     (calc.partitions[0] ? segmentDetails.get(calc.partitions[0].id) : segmentDetails.get('op-reserve'));
 
+  const statusTone = (status: NandValidationStatus) => {
+    if (status === 'critical') {
+      return {
+        box: 'border-rose-300 dark:border-rose-900 bg-rose-50/80 dark:bg-rose-950/35',
+        text: 'text-rose-800 dark:text-rose-200',
+        sub: 'text-rose-700/90 dark:text-rose-300/90',
+        label: 'Corte crítico',
+      };
+    }
+    if (status === 'warning') {
+      return {
+        box: 'border-amber-300 dark:border-amber-900 bg-amber-50/75 dark:bg-amber-950/30',
+        text: 'text-amber-900 dark:text-amber-200',
+        sub: 'text-amber-800/90 dark:text-amber-300/90',
+        label: 'Aviso',
+      };
+    }
+    return {
+      box: 'border-emerald-200 dark:border-emerald-900/80 bg-emerald-50/60 dark:bg-emerald-950/25',
+      text: 'text-emerald-800 dark:text-emerald-200',
+      sub: 'text-emerald-700/90 dark:text-emerald-300/85',
+      label: 'OK',
+    };
+  };
+
+  const bannerTone = statusTone(validation.overallStatus);
+
   return (
     <section
       id="partition-map"
@@ -109,7 +220,7 @@ export function PartitionMapAndTable({ config, calc }: PartitionMapAndTableProps
         <div className="flex flex-wrap items-baseline justify-between gap-3">
           <div>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Bloque 2 · Mapa visual de alineación y tabla de particionamiento exacto
+              Bloque 2 · Mapa visual de alineación, validador automático NAND y tabla exacta
             </p>
             <h2 className="text-xl font-bold text-slate-900 dark:text-slate-100 mt-0.5">
               Geometría LBA ({calc.lbaSize} B) y Fronteras de Superblock
@@ -120,10 +231,138 @@ export function PartitionMapAndTable({ config, calc }: PartitionMapAndTableProps
           </div>
         </div>
 
+        {/* Automatic NAND Boundary & Erase Block Validator Panel */}
+        <div
+          role={validation.overallStatus === 'critical' ? 'alert' : 'status'}
+          className={`mt-4 rounded-md border p-3.5 space-y-3 ${bannerTone.box}`}
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              {validation.overallStatus === 'critical' ? (
+                <ShieldAlert className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+              ) : validation.overallStatus === 'warning' ? (
+                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              ) : (
+                <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+              )}
+              <div className="min-w-0">
+                <div className={`text-xs font-semibold ${bannerTone.text}`}>
+                  {validation.overallStatus === 'critical'
+                    ? `Validador NAND: ${validation.criticalCount} interrupción(es) crítica(s) de celda o Erase Block detectada(s)`
+                    : validation.overallStatus === 'warning'
+                      ? `Validador NAND: Sin cortes físicos, ${validation.warningCount} advertencia(s) de eficiencia`
+                      : `Validador NAND: Geometría íntegra — 0 cortes en celdas (${profile.pageSizeKiB.value} KiB) ni Erase Blocks (${eraseBlockMiB} MiB)`}
+                </div>
+                <p className={`text-[11px] mt-0.5 ${bannerTone.sub}`}>
+                  Auditoría automática en tiempo real de inicio/fin de cada partición y offsets acumulados del stack frente a la física NAND de {profile.modelName}.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {validation.criticalCount > 0 || validation.hasCustomOffsets ? (
+                <button
+                  type="button"
+                  onClick={handleAutoAlignAll}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Wrench className="w-3.5 h-3.5" />
+                  <span>Auto-alinear a {calc.layers.masterAlignmentMiB} MiB</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleSimulateMisalignment}
+                  title="Prueba el validador inyectando un sector típico desalineado (1 MiB + 1 LBA) en la partición #1"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#111827] text-slate-700 dark:text-slate-200 hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <FlaskConical className="w-3.5 h-3.5" />
+                  <span>Probar corte de Erase Block</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* 6-Boundary Live Audit Matrix */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+            {validation.checkedBoundaries.map((chk) => {
+              const t = statusTone(chk.status);
+              return (
+                <div
+                  key={chk.id}
+                  title={chk.detail}
+                  className="rounded border border-slate-200/80 dark:border-slate-800/90 bg-white/85 dark:bg-[#111827]/90 px-2.5 py-2"
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-[11px] font-medium text-slate-700 dark:text-slate-300 truncate">
+                      {chk.label}
+                    </span>
+                    <span className={`text-[10px] font-mono font-semibold shrink-0 ${t.text}`}>
+                      {chk.status === 'ok' ? 'OK' : chk.status === 'warning' ? 'Aviso' : 'Corte'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                    {chk.sizeText}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Explicit Violation Alerts with 1-Click Fix */}
+          {validation.violations.length > 0 && (
+            <div className="space-y-1.5 pt-1 border-t border-slate-200/70 dark:border-slate-800/80">
+              {validation.violations.map((v) => {
+                const isCrit = v.severity === 'critical';
+                return (
+                  <div
+                    key={v.id}
+                    className={`rounded-md px-3 py-2 flex flex-wrap items-start justify-between gap-2 text-xs border ${
+                      isCrit
+                        ? 'bg-white dark:bg-[#111827] border-rose-200 dark:border-rose-900/80 text-rose-900 dark:text-rose-200'
+                        : 'bg-white dark:bg-[#111827] border-amber-200 dark:border-amber-900/80 text-amber-900 dark:text-amber-200'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5 font-semibold">
+                        {isCrit ? (
+                          <AlertCircle className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400 shrink-0" />
+                        ) : (
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                        )}
+                        <span>{v.title}</span>
+                        {v.offendingSector && (
+                          <span className="font-mono text-[11px] font-normal text-slate-500 dark:text-slate-400 tabular-nums">
+                            · sector {formatNumber(v.offendingSector)}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                        {v.detail}
+                      </p>
+                    </div>
+
+                    {v.partitionId && v.scope === 'partition' && v.suggestedStartSector && (
+                      <button
+                        type="button"
+                        onClick={() => handleFixSinglePartition(v.partitionId!)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-rose-300 dark:border-rose-800 text-[11px] font-mono font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <CheckCircle2 className="w-3 h-3" />
+                        <span>Corregir → {formatNumber(v.suggestedStartSector)}</span>
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
         {calc.overflowError && (
           <div
             role="alert"
-            className="mt-4 p-3 rounded-md border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 flex items-start gap-2.5 text-xs text-rose-800 dark:text-rose-200"
+            className="mt-3 p-3 rounded-md border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 flex items-start gap-2.5 text-xs text-rose-800 dark:text-rose-200"
           >
             <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
             <span>{calc.overflowError}</span>
@@ -164,23 +403,46 @@ export function PartitionMapAndTable({ config, calc }: PartitionMapAndTableProps
               if (rawPct <= 0) return null;
               const palette = SEGMENT_COLORS[idx % SEGMENT_COLORS.length];
               const isSelected = selectedId === p.id;
+              const isCritical = p.nandAudit.status === 'critical';
               return (
                 <button
                   key={p.id}
                   type="button"
                   onMouseEnter={() => setSelectedId(p.id)}
                   onClick={() => setSelectedId(p.id)}
-                  style={{ flexGrow: Math.max(2, rawPct), minWidth: '34px' }}
-                  className={`h-full ${palette.bg} ${palette.text} px-1.5 flex flex-col items-center justify-center border-r border-white/30 dark:border-slate-900/50 transition-opacity overflow-hidden cursor-pointer ${
-                    isSelected ? 'ring-2 ring-inset ring-white dark:ring-slate-950' : 'hover:opacity-90'
+                  style={{
+                    flexGrow: Math.max(2, rawPct),
+                    minWidth: '38px',
+                    ...(isCritical
+                      ? {
+                          backgroundImage:
+                            'repeating-linear-gradient(-45deg, rgba(159, 18, 57, 0.92), rgba(159, 18, 57, 0.92) 6px, rgba(225, 29, 72, 0.92) 6px, rgba(225, 29, 72, 0.92) 12px)',
+                        }
+                      : {}),
+                  }}
+                  className={`h-full ${isCritical ? 'bg-rose-600 text-white' : `${palette.bg} ${palette.text}`} px-1.5 flex flex-col items-center justify-center border-r border-white/30 dark:border-slate-900/50 transition-opacity overflow-hidden cursor-pointer ${
+                    isSelected
+                      ? 'ring-2 ring-inset ring-white dark:ring-slate-950'
+                      : isCritical
+                        ? 'ring-2 ring-inset ring-rose-200/80'
+                        : 'hover:opacity-90'
                   }`}
-                  title={`#${p.index} ${p.name} (${p.mountPoint}) — ${p.sizeGiB.toFixed(2)} GiB`}
+                  title={
+                    isCritical
+                      ? `ALERTA NAND — #${p.index} ${p.name}: ${p.nandAudit.issues[0]?.title}`
+                      : `#${p.index} ${p.name} (${p.mountPoint}) — ${p.sizeGiB.toFixed(2)} GiB`
+                  }
                 >
-                  <span className="text-[11px] font-mono font-semibold truncate max-w-full">
-                    {p.name}
+                  <span className="inline-flex items-center gap-1 text-[11px] font-mono font-semibold truncate max-w-full">
+                    {isCritical && <AlertTriangle className="w-3 h-3 shrink-0" />}
+                    <span className="truncate">{p.name}</span>
                   </span>
-                  <span className="text-[10px] font-mono opacity-85 truncate max-w-full tabular-nums">
-                    {p.sizeGiB >= 1 ? `${p.sizeGiB.toFixed(0)}G` : `${p.sizeMiB}M`}
+                  <span className="text-[10px] font-mono opacity-90 truncate max-w-full tabular-nums">
+                    {isCritical
+                      ? 'Corte EB'
+                      : p.sizeGiB >= 1
+                        ? `${p.sizeGiB.toFixed(0)}G`
+                        : `${p.sizeMiB}M`}
                   </span>
                 </button>
               );
@@ -229,30 +491,111 @@ export function PartitionMapAndTable({ config, calc }: PartitionMapAndTableProps
             </button>
           </div>
 
-          {/* Interactive Segment Inspector Bar */}
+          {/* Interactive Segment Inspector Bar + Erase Block Cross-Section Strip */}
           {activeInspection && (
-            <div className="p-3 rounded-md bg-slate-50 dark:bg-[#0B101C] border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
-              <div>
-                <span className="font-semibold text-slate-900 dark:text-slate-100">
-                  {activeInspection.label}
-                </span>
-                <span className="mx-2 text-slate-400">·</span>
-                <span className="font-mono text-slate-600 dark:text-slate-400">
-                  {activeInspection.mount}
-                </span>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                  {activeInspection.detail}
-                </div>
-              </div>
-              <div className="font-mono tabular-nums text-right text-slate-700 dark:text-slate-300">
+            <div className="p-3 rounded-md bg-slate-50 dark:bg-[#0B101C] border border-slate-200 dark:border-slate-800 space-y-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  Sectores: <span className="font-semibold">{formatNumber(activeInspection.startSector)}</span> →{' '}
-                  <span className="font-semibold">{formatNumber(activeInspection.endSector)}</span>
+                  <span className="font-semibold text-slate-900 dark:text-slate-100">
+                    {activeInspection.label}
+                  </span>
+                  <span className="mx-2 text-slate-400">·</span>
+                  <span className="font-mono text-slate-600 dark:text-slate-400">
+                    {activeInspection.mount}
+                  </span>
+                  <div
+                    className={`text-[11px] mt-0.5 ${
+                      activeInspection.partition?.nandAudit.status === 'critical'
+                        ? 'text-rose-600 dark:text-rose-400 font-medium'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {activeInspection.detail}
+                  </div>
                 </div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Offset: {formatNumber(activeInspection.offsetMiB)} MiB · Tamaño: {activeInspection.sizeText}
+                <div className="font-mono tabular-nums text-right text-slate-700 dark:text-slate-300">
+                  <div>
+                    Sectores:{' '}
+                    <span className="font-semibold">
+                      {formatNumber(activeInspection.startSector)}
+                    </span>{' '}
+                    →{' '}
+                    <span className="font-semibold">
+                      {formatNumber(activeInspection.endSector)}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Offset: {formatNumber(activeInspection.offsetMiB)} MiB · Tamaño:{' '}
+                    {activeInspection.sizeText}
+                  </div>
                 </div>
               </div>
+
+              {/* Visual Erase Block Boundary Cross-Section for Selected Partition */}
+              {activeInspection.partition && (
+                <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800/80 space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="font-medium text-slate-600 dark:text-slate-400">
+                      Posición del inicio dentro del Erase Block #{formatNumber(activeInspection.partition.nandAudit.eraseBlockIndexStart)} ({eraseBlockMiB} MiB):
+                    </span>
+                    <span
+                      className={`font-mono tabular-nums font-medium ${
+                        activeInspection.partition.nandAudit.alignedEraseBlockStart
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-rose-600 dark:text-rose-400'
+                      }`}
+                    >
+                      {activeInspection.partition.nandAudit.alignedEraseBlockStart
+                        ? '0 KiB (frontera exacta)'
+                        : `+${formatNumber(Math.round(activeInspection.partition.nandAudit.startByteOffsetInEraseBlock / 1024))} KiB dentro del EB (faltan ${formatNumber(activeInspection.partition.nandAudit.driftKiBToNextEraseBlock)} KiB)`}
+                    </span>
+                  </div>
+
+                  <div className="relative h-3 w-full rounded bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                    {activeInspection.partition.nandAudit.alignedEraseBlockStart ? (
+                      <div className="h-full w-full bg-emerald-500/30 dark:bg-emerald-500/25 flex items-center">
+                        <div className="h-full w-1 bg-emerald-600 dark:bg-emerald-400" />
+                      </div>
+                    ) : (
+                      <>
+                        <div
+                          className="h-full bg-rose-500/35 dark:bg-rose-500/40"
+                          style={{
+                            width: `${Math.max(
+                              2,
+                              Math.min(
+                                98,
+                                (activeInspection.partition.nandAudit.startByteOffsetInEraseBlock /
+                                  validation.eraseBlockBytes) *
+                                  100
+                              )
+                            )}%`,
+                          }}
+                        />
+                        <div
+                          className="absolute top-0 bottom-0 w-1 bg-rose-600 dark:bg-rose-400"
+                          style={{
+                            left: `${Math.max(
+                              1,
+                              Math.min(
+                                98,
+                                (activeInspection.partition.nandAudit.startByteOffsetInEraseBlock /
+                                  validation.eraseBlockBytes) *
+                                  100
+                              )
+                            )}%`,
+                          }}
+                        />
+                      </>
+                    )}
+                  </div>
+                  <div className="flex justify-between text-[10px] font-mono tabular-nums text-slate-400">
+                    <span>0 MiB (inicio EB)</span>
+                    <span>{(eraseBlockMiB / 2).toFixed(1)} MiB</span>
+                    <span>{eraseBlockMiB} MiB (fin EB)</span>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -269,7 +612,7 @@ export function PartitionMapAndTable({ config, calc }: PartitionMapAndTableProps
               <th className="py-2.5 px-3 text-right">Tamaño</th>
               <th className="py-2.5 px-3 text-right">Sector Inicio</th>
               <th className="py-2.5 px-3 text-right">Sector Fin</th>
-              <th className="py-2.5 px-4 text-right">Alineación A</th>
+              <th className="py-2.5 px-4 text-right">Auditoría NAND / A</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-200/80 dark:divide-slate-800/80 text-xs">
@@ -299,19 +642,39 @@ export function PartitionMapAndTable({ config, calc }: PartitionMapAndTableProps
             {calc.partitions.map((p, idx) => {
               const palette = SEGMENT_COLORS[idx % SEGMENT_COLORS.length];
               const isSelected = selectedId === p.id;
+              const isCritical = p.nandAudit.status === 'critical';
+              const criticalLabel = !p.nandAudit.aligned4KCell
+                ? 'Corte Celda 4K'
+                : !p.nandAudit.alignedNandPage
+                  ? 'Corte Página NAND'
+                  : !p.nandAudit.alignedEraseBlockStart || !p.nandAudit.alignedEraseBlockEnd
+                    ? 'Corte Erase Block'
+                    : !p.nandAudit.alignedStackedPayload
+                      ? 'Desfase Stack'
+                      : 'Solapamiento';
+
               return (
                 <tr
                   key={p.id}
                   onClick={() => setSelectedId(p.id)}
                   className={`cursor-pointer transition-colors ${
-                    isSelected
-                      ? 'bg-blue-50/80 dark:bg-blue-950/40'
-                      : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/30'
+                    isCritical
+                      ? isSelected
+                        ? 'bg-rose-100/80 dark:bg-rose-950/50'
+                        : 'bg-rose-50/60 dark:bg-rose-950/25 hover:bg-rose-100/60 dark:hover:bg-rose-950/40'
+                      : isSelected
+                        ? 'bg-blue-50/80 dark:bg-blue-950/40'
+                        : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/30'
                   }`}
                 >
                   <td className="py-2.5 px-4 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
                     <span className="inline-flex items-center gap-2">
-                      <span className={`w-2 h-2 rounded-xs shrink-0 ${palette.legend}`} aria-hidden="true" />
+                      <span
+                        className={`w-2 h-2 rounded-xs shrink-0 ${
+                          isCritical ? 'bg-rose-600 dark:bg-rose-500' : palette.legend
+                        }`}
+                        aria-hidden="true"
+                      />
                       <span className="font-mono">
                         #{p.index} {p.name}
                       </span>
@@ -330,22 +693,57 @@ export function PartitionMapAndTable({ config, calc }: PartitionMapAndTableProps
                       : `${formatNumber(p.sizeMiB)} MiB`}
                     <span className="block text-[10px] text-slate-400">
                       {formatNumber(p.sizeMiB)} MiB
+                      {p.nandAudit.wasAutoPaddedFromMiB
+                        ? ` (auto ↑ de ${p.nandAudit.wasAutoPaddedFromMiB})`
+                        : ''}
                     </span>
                   </td>
-                  <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                  <td
+                    className={`py-2.5 px-3 text-right font-mono tabular-nums ${
+                      isCritical && !p.nandAudit.alignedEraseBlockStart
+                        ? 'text-rose-700 dark:text-rose-400 font-semibold'
+                        : 'text-slate-900 dark:text-slate-100'
+                    }`}
+                  >
                     {formatNumber(p.startSector)}
+                    {p.nandAudit.hasCustomStart && (
+                      <span className="block text-[10px] text-slate-400 font-normal">manual</span>
+                    )}
                   </td>
-                  <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                  <td
+                    className={`py-2.5 px-3 text-right font-mono tabular-nums ${
+                      isCritical && !p.nandAudit.alignedEraseBlockEnd
+                        ? 'text-rose-700 dark:text-rose-400 font-semibold'
+                        : 'text-slate-900 dark:text-slate-100'
+                    }`}
+                  >
                     {formatNumber(p.endSector)}
                   </td>
                   <td className="py-2.5 px-4 text-right font-mono tabular-nums whitespace-nowrap">
-                    {p.alignedToA ? (
+                    {!isCritical && p.alignedToA ? (
                       <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-medium">
                         <Check className="w-3.5 h-3.5" />
                         <span>{formatNumber(p.alignmentUnits)} × A</span>
                       </span>
                     ) : (
-                      <span className="text-rose-600 dark:text-rose-400">Desalineado</span>
+                      <div className="inline-flex flex-col items-end gap-0.5">
+                        <span className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400 font-semibold">
+                          <AlertTriangle className="w-3.5 h-3.5" />
+                          <span>{criticalLabel}</span>
+                        </span>
+                        {p.nandAudit.hasCustomStart && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleFixSinglePartition(p.id);
+                            }}
+                            className="text-[10px] text-blue-600 dark:text-blue-400 hover:underline font-sans font-medium cursor-pointer"
+                          >
+                            Alinear a {formatNumber(p.nandAudit.suggestedStartSector)}
+                          </button>
+                        )}
+                      </div>
                     )}
                   </td>
                 </tr>

@@ -2,7 +2,12 @@ import type {
   CalculatedPartition,
   GeometryCalculationResult,
   LayerParameters,
+  NandBoundaryCheckSummary,
+  NandBoundaryViolation,
+  NandValidationReport,
+  NandValidationStatus,
   OptimizerConfig,
+  PartitionNandAudit,
   SsdHardwareProfile,
 } from '../types/nvme';
 import {
@@ -200,16 +205,76 @@ export function calculateNvmeGeometry(
   const opActualPercent =
     totalSectors > 0n ? (Number(opReservedSectors) / Number(totalSectors)) * 100 : clampedOp;
 
-  // 4. Exact Partition Table Calculation
-  // Start partition 1 at exactly 1 * A_sectors (always >= 1 MiB, safely past primary GPT header)
+  // 4. Intermediate Layers Pre-Calculation (needed to audit stacked payload offsets per partition)
+  const inferredOptIo = nextPowerOfTwo(
+    Math.min(1024 * 1024, Math.max(64 * 1024, pageSizeBytes * planes))
+  );
+  const rawOptIo = userOptIo || npwaBytes || npwgBytes || inferredOptIo;
+  const effectiveOptimalIoBytes = Math.min(
+    masterAlignmentBytes,
+    Math.max(4096, nextPowerOfTwo(rawOptIo))
+  );
+
+  const raidChunkKiB = Math.max(128, Math.min(1024, Math.round(effectiveOptimalIoBytes / 1024)));
+  const raidDataDisks =
+    !config.stack.raidMdadm
+      ? 1
+      : config.raidLevel === '1'
+        ? 1
+        : config.raidLevel === '10'
+          ? Math.max(1, Math.floor(config.raidDevices / 2))
+          : config.raidLevel === '5'
+            ? Math.max(1, config.raidDevices - 1)
+            : Math.max(1, config.raidDevices);
+
+  const raidStripeBytes = config.stack.raidMdadm ? raidChunkKiB * 1024 * raidDataDisks : masterAlignmentBytes;
+  const stackedAlignmentBytes = Math.min(64 * MIB, Math.max(masterAlignmentBytes, lcm(masterAlignmentBytes, raidStripeBytes)));
+  const stackedAlignmentMiB = Math.max(1, Math.round(stackedAlignmentBytes / MIB));
+
+  const luksAlignBytes = Math.max(stackedAlignmentBytes, effectiveOptimalIoBytes);
+  const luksPayloadAlignSectors512 = Math.round(luksAlignBytes / 512);
+  const lvmDataAlignmentKiB = Math.max(1024, Math.round(stackedAlignmentBytes / 1024));
+  const lvmPhysicalExtentMiB = Math.min(64, Math.max(4, nextPowerOfTwo(stackedAlignmentMiB)));
+
+  // Resolve user-customized stacked layer offsets (from FilesystemTuningStudio) to detect hidden payload drift
+  const tuning = resolveTuningConfig(config);
+  const effectiveRaidDataOffsetBytes = config.stack.raidMdadm
+    ? BigInt(
+        parsePositiveInt(tuning.paramValues?.raid_data_offset ?? '') ?? masterAlignmentMiB
+      ) * MIB_BIG
+    : 0n;
+  const effectiveLvmDataAlignBytes = config.stack.lvm
+    ? BigInt(
+        parsePositiveInt(tuning.paramValues?.lvm_dataalignment ?? '') ?? lvmDataAlignmentKiB
+      ) * 1024n
+    : 0n;
+  const effectiveLuksPayloadBytes = config.stack.luks2
+    ? BigInt(
+        parsePositiveInt(tuning.paramValues?.luks_align_payload ?? '') ?? luksPayloadAlignSectors512
+      ) * 512n
+    : 0n;
+  const stackedLayerHeaderOffsetBytes =
+    effectiveRaidDataOffsetBytes + effectiveLvmDataAlignBytes + effectiveLuksPayloadBytes;
+
+  // 5. Exact Partition Table Calculation + Automatic NAND Boundary Validator
   const gptHeaderReservedSectors = masterAlignmentSectors;
   const gptHeaderReservedMiB = masterAlignmentMiB;
+  const gptPrimaryMinSector = lbaSize === 4096 ? 6n : 34n;
+
+  const cell4kBytesBig = 4096n;
+  const pageSizeBytesBig = BigInt(pageSizeBytes);
+  const multiPlaneBytes = pageSizeBytes * planes;
+  const multiPlaneBytesBig = BigInt(multiPlaneBytes);
+  const eraseBlockBytesBig = BigInt(eraseBlockBytes);
+  const stackedAlignmentBytesBig = BigInt(stackedAlignmentBytes);
 
   let cursor = gptHeaderReservedSectors;
+  let prevEndSector: bigint | null = null;
   const calculatedPartitions: CalculatedPartition[] = [];
+  const allViolations: NandBoundaryViolation[] = [];
   let overflowError: string | null = null;
+  let hasCustomOffsets = false;
 
-  // Pre-calculate fixed partition requirements to handle 'remaining' cleanly
   const partitions = config.partitions;
   const remainingIndex = partitions.findIndex((p) => p.unit === 'remaining');
 
@@ -230,31 +295,50 @@ export function calculateNvmeGeometry(
 
   for (let i = 0; i < partitions.length; i++) {
     const p = partitions[i];
+    const customStart = p.customStartSector ? parsePositiveBigInt(p.customStartSector) : null;
+    const hasCustomStart = customStart !== null;
+    if (hasCustomStart) {
+      hasCustomOffsets = true;
+    }
+
+    const startSector = customStart !== null ? customStart : cursor;
     let sectorCount: bigint;
+    let wasAutoPaddedFromMiB: number | undefined;
 
     if (p.unit === 'remaining') {
-      const available = usableSectors - cursor - fixedSectorsAfterRemaining;
+      const available = usableSectors - startSector - fixedSectorsAfterRemaining;
       if (available < masterAlignmentSectors) {
         overflowError = `Sin espacio útil suficiente para la partición "${p.name || `#${i + 1}`}". Reduce el tamaño de las particiones fijas o el porcentaje de OP.`;
         sectorCount = 0n;
+      } else if (hasCustomStart) {
+        // Keep exact span up to usableSectors boundary when auditing custom start
+        sectorCount = available > 0n ? available : 0n;
       } else {
-        // Already exact multiple of A_sectors because usableSectors, cursor, and fixedSectorsAfterRemaining are multiples of A
         sectorCount = (available / masterAlignmentSectors) * masterAlignmentSectors;
       }
     } else {
-      const sizeMiB =
+      const sizeMiBReq =
         p.unit === 'GiB' ? Math.max(1, p.sizeValue * 1024) : Math.max(1, p.sizeValue);
-      const reqBytes = BigInt(Math.round(sizeMiB)) * MIB_BIG;
+      const reqBytes = BigInt(Math.round(sizeMiBReq)) * MIB_BIG;
       const reqSectors = (reqBytes + lbaBig - 1n) / lbaBig;
-      const alignedCount =
-        ((reqSectors + masterAlignmentSectors - 1n) / masterAlignmentSectors) * masterAlignmentSectors;
-      sectorCount = alignedCount >= masterAlignmentSectors ? alignedCount : masterAlignmentSectors;
+      if (hasCustomStart) {
+        // When user specifies a custom start sector, preserve exact requested sector count so end-boundary breaks are honestly audited
+        sectorCount = reqSectors > 0n ? reqSectors : 1n;
+      } else {
+        const alignedCount =
+          ((reqSectors + masterAlignmentSectors - 1n) / masterAlignmentSectors) * masterAlignmentSectors;
+        sectorCount = alignedCount >= masterAlignmentSectors ? alignedCount : masterAlignmentSectors;
+        const actualMiB = Number((sectorCount * lbaBig) / MIB_BIG);
+        if (actualMiB !== Math.round(sizeMiBReq)) {
+          wasAutoPaddedFromMiB = Math.round(sizeMiBReq);
+        }
+      }
     }
 
-    const startSector = cursor;
     const endSector = sectorCount > 0n ? startSector + sectorCount - 1n : startSector;
+    const endExclusiveSector = startSector + sectorCount;
 
-    if (sectorCount > 0n && startSector + sectorCount > usableSectors) {
+    if (sectorCount > 0n && endExclusiveSector > usableSectors) {
       overflowError = `Las particiones superan el límite superior útil (${usableSectors.toString()} sectores tras ${clampedOp}% OP). Ajusta los tamaños o reduce el OP.`;
     }
 
@@ -263,11 +347,205 @@ export function calculateNvmeGeometry(
     const sizeGiB = sizeMiB / 1024;
     const alignmentUnits = Number(sectorCount / masterAlignmentSectors);
     const isEfi = Boolean(p.isEfi || p.mountPoint.trim() === '/boot/efi');
+    const partName = p.name.trim() || `part${i + 1}`;
+    const partLabel = `#${i + 1} ${partName}`;
+
+    // --- Automatic NAND Cell, Page, Multi-Plane & Erase Block Boundary Audit ---
+    const startByte = startSector * lbaBig;
+    const endExclusiveByte = endExclusiveSector * lbaBig;
+    const effectivePayloadStartByte = isEfi ? startByte : startByte + stackedLayerHeaderOffsetBytes;
+
+    const aligned4KCell = startByte % cell4kBytesBig === 0n && endExclusiveByte % cell4kBytesBig === 0n;
+    const alignedNandPage = startByte % pageSizeBytesBig === 0n && endExclusiveByte % pageSizeBytesBig === 0n;
+    const alignedMultiPlane = startByte % multiPlaneBytesBig === 0n && endExclusiveByte % multiPlaneBytesBig === 0n;
+    const alignedEraseBlockStart = startByte % eraseBlockBytesBig === 0n;
+    const alignedEraseBlockEnd = endExclusiveByte % eraseBlockBytesBig === 0n;
+    const alignedStackedPayload =
+      isEfi ||
+      (effectivePayloadStartByte % eraseBlockBytesBig === 0n &&
+        effectivePayloadStartByte % stackedAlignmentBytesBig === 0n);
+
+    const startByteOffsetInEraseBlock = Number(startByte % eraseBlockBytesBig);
+    const endByteOffsetInEraseBlock = Number(endExclusiveByte % eraseBlockBytesBig);
+    const eraseBlockIndexStart = Number(startByte / eraseBlockBytesBig);
+    const driftBytesToNextEraseBlock =
+      startByteOffsetInEraseBlock === 0 ? 0 : eraseBlockBytes - startByteOffsetInEraseBlock;
+    const driftKiBToNextEraseBlock = Math.round(driftBytesToNextEraseBlock / 1024);
+
+    // Compute clean suggested start sector >= max(gptHeaderReservedSectors, prevEndSector+1, startSector) aligned to A
+    const minCleanBase =
+      prevEndSector !== null && prevEndSector + 1n > gptHeaderReservedSectors
+        ? prevEndSector + 1n
+        : gptHeaderReservedSectors;
+    const targetMin = startSector > minCleanBase ? startSector : minCleanBase;
+    const suggestedStartSectorBig =
+      ((targetMin + masterAlignmentSectors - 1n) / masterAlignmentSectors) * masterAlignmentSectors;
+    const suggestedStartSector = suggestedStartSectorBig.toString();
+
+    const partIssues: NandBoundaryViolation[] = [];
+
+    if (startSector < gptPrimaryMinSector) {
+      partIssues.push({
+        id: `${p.id}-gpt-primary`,
+        severity: 'critical',
+        scope: 'partition',
+        partitionId: p.id,
+        partitionLabel: partLabel,
+        boundaryType: 'gpt_overlap',
+        title: `${partLabel}: invasión de tabla GPT primaria`,
+        detail: `El sector de inicio ${startSector.toString()} se solapa con la cabecera GPT primaria (requiere >= sector ${gptPrimaryMinSector.toString()}).`,
+        offendingSector: startSector.toString(),
+        suggestedStartSector,
+      });
+    }
+
+    if (prevEndSector !== null && startSector <= prevEndSector) {
+      partIssues.push({
+        id: `${p.id}-overlap`,
+        severity: 'critical',
+        scope: 'partition',
+        partitionId: p.id,
+        partitionLabel: partLabel,
+        boundaryType: 'gpt_overlap',
+        title: `${partLabel}: solapamiento de sectores con la partición anterior`,
+        detail: `Inicia en sector ${startSector.toString()}, pero la partición anterior termina en ${prevEndSector.toString()}.`,
+        offendingSector: startSector.toString(),
+        suggestedStartSector,
+      });
+    }
+
+    if (!aligned4KCell) {
+      partIssues.push({
+        id: `${p.id}-cell-4k`,
+        severity: 'critical',
+        scope: 'partition',
+        partitionId: p.id,
+        partitionLabel: partLabel,
+        boundaryType: 'cell_4k',
+        title: `${partLabel}: interrupción de celda física 4 KiB`,
+        detail: `Offset ${startByte.toString()} B (sector ${startSector.toString()}) no es múltiplo de 4096 B. Provoca Read-Modify-Write doble en cada escritura de 4 KiB y dispara el WAF.`,
+        offendingSector: startSector.toString(),
+        offsetIntoEraseBlockKiB: Math.round(startByteOffsetInEraseBlock / 1024),
+        suggestedStartSector,
+      });
+    } else if (!alignedNandPage) {
+      partIssues.push({
+        id: `${p.id}-nand-page`,
+        severity: 'critical',
+        scope: 'partition',
+        partitionId: p.id,
+        partitionLabel: partLabel,
+        boundaryType: 'nand_page',
+        title: `${partLabel}: corte en página física NAND (${profile.pageSizeKiB.value} KiB)`,
+        detail: `El offset cae a +${Math.round(Number(startByte % pageSizeBytesBig) / 1024)} KiB dentro de una página NAND de ${profile.pageSizeKiB.value} KiB, obligando a la controladora a programar dos páginas físicas.`,
+        offendingSector: startSector.toString(),
+        offsetIntoEraseBlockKiB: Math.round(startByteOffsetInEraseBlock / 1024),
+        suggestedStartSector,
+      });
+    } else if (!alignedMultiPlane) {
+      partIssues.push({
+        id: `${p.id}-multi-plane`,
+        severity: 'critical',
+        scope: 'partition',
+        partitionId: p.id,
+        partitionLabel: partLabel,
+        boundaryType: 'multi_plane',
+        title: `${partLabel}: frontera Multi-Plane (${Math.round(multiPlaneBytes / 1024)} KiB) interrumpida`,
+        detail: `El inicio o fin desalinea el paralelismo de ${planes} planos × ${profile.pageSizeKiB.value} KiB, degradando IOPS concurrentes.`,
+        offendingSector: startSector.toString(),
+        offsetIntoEraseBlockKiB: Math.round(startByteOffsetInEraseBlock / 1024),
+        suggestedStartSector,
+      });
+    }
+
+    if (!alignedEraseBlockStart || !alignedEraseBlockEnd) {
+      const offsetMiBInEB = (startByteOffsetInEraseBlock / MIB).toFixed(2);
+      const endMiBInEB = (endByteOffsetInEraseBlock / MIB).toFixed(2);
+      const whichBoundary =
+        !alignedEraseBlockStart && !alignedEraseBlockEnd
+          ? `inicio (+${offsetMiBInEB} MiB en EB #${eraseBlockIndexStart}) y fin (+${endMiBInEB} MiB)`
+          : !alignedEraseBlockStart
+            ? `inicio (+${offsetMiBInEB} MiB dentro del Erase Block #${eraseBlockIndexStart})`
+            : `sector final (+${endMiBInEB} MiB dentro de un Erase Block de ${profile.eraseBlockMiB.value} MiB)`;
+      partIssues.push({
+        id: `${p.id}-erase-block`,
+        severity: 'critical',
+        scope: 'partition',
+        partitionId: p.id,
+        partitionLabel: partLabel,
+        boundaryType: 'erase_block',
+        title: `${partLabel}: interrupción de Erase Block crítico (${profile.eraseBlockMiB.value} MiB)`,
+        detail: `Corte en ${whichBoundary}. El recolector de basura (GC) deberá relocalizar bloques compartidos entre particiones, aumentando WAF y latencia p99. Faltan ${driftKiBToNextEraseBlock} KiB para la siguiente frontera limpia (sector ${suggestedStartSector}).`,
+        offendingSector: !alignedEraseBlockStart ? startSector.toString() : endSector.toString(),
+        offsetIntoEraseBlockKiB: Math.round(
+          (!alignedEraseBlockStart ? startByteOffsetInEraseBlock : endByteOffsetInEraseBlock) / 1024
+        ),
+        suggestedStartSector,
+      });
+    }
+
+    if (!alignedStackedPayload && stackedLayerHeaderOffsetBytes > 0n) {
+      const payloadDriftKiB = Math.round(
+        Number(effectivePayloadStartByte % eraseBlockBytesBig) / 1024
+      );
+      partIssues.push({
+        id: `${p.id}-stacked-offset`,
+        severity: 'critical',
+        scope: 'stack',
+        partitionId: p.id,
+        partitionLabel: partLabel,
+        boundaryType: 'stacked_layer',
+        title: `${partLabel}: desplazamiento acumulado del stack rompe el Erase Block`,
+        detail: `El offset acumulado de cabeceras (${Math.round(Number(stackedLayerHeaderOffsetBytes) / 1024)} KiB entre RAID/LVM/LUKS2) desplaza los datos del filesystem +${payloadDriftKiB} KiB dentro de un Erase Block de ${profile.eraseBlockMiB.value} MiB. Ajusta --dataalignment / --align-payload / --data-offset a múltiplos de ${stackedAlignmentMiB} MiB.`,
+        offendingSector: startSector.toString(),
+        offsetIntoEraseBlockKiB: payloadDriftKiB,
+      });
+    }
+
+    if (sectorCount > 0n && endExclusiveSector > usableSectors) {
+      partIssues.push({
+        id: `${p.id}-op-intrusion`,
+        severity: 'critical',
+        scope: 'partition',
+        partitionId: p.id,
+        partitionLabel: partLabel,
+        boundaryType: 'op_intrusion',
+        title: `${partLabel}: invasión de reserva OP / GPT secundaria`,
+        detail: `El sector final ${endSector.toString()} invade la zona reservada de Over-Provisioning (límite útil: ${(usableSectors - 1n).toString()}).`,
+        offendingSector: endSector.toString(),
+      });
+    }
+
+    const partStatus: NandValidationStatus = partIssues.some((v) => v.severity === 'critical')
+      ? 'critical'
+      : partIssues.some((v) => v.severity === 'warning')
+        ? 'warning'
+        : 'ok';
+
+    allViolations.push(...partIssues);
+
+    const nandAudit: PartitionNandAudit = {
+      status: partStatus,
+      aligned4KCell,
+      alignedNandPage,
+      alignedMultiPlane,
+      alignedEraseBlockStart,
+      alignedEraseBlockEnd,
+      alignedStackedPayload,
+      startByteOffsetInEraseBlock,
+      endByteOffsetInEraseBlock,
+      eraseBlockIndexStart,
+      driftKiBToNextEraseBlock,
+      suggestedStartSector,
+      wasAutoPaddedFromMiB,
+      hasCustomStart,
+      issues: partIssues,
+    };
 
     calculatedPartitions.push({
       id: p.id,
       index: i + 1,
-      name: p.name.trim() || `part${i + 1}`,
+      name: partName,
       mountPoint: p.mountPoint.trim() || `/mnt/part${i + 1}`,
       isEfi,
       startSector: startSector.toString(),
@@ -277,54 +555,145 @@ export function calculateNvmeGeometry(
       sizeMiB,
       sizeGiB,
       alignmentUnits,
-      alignedToA: startSector % masterAlignmentSectors === 0n && sectorCount % masterAlignmentSectors === 0n,
+      alignedToA:
+        startSector % masterAlignmentSectors === 0n &&
+        sectorCount % masterAlignmentSectors === 0n &&
+        partStatus !== 'critical',
       typeCode: getSgdiskTypeCode(isEfi, config),
       deviceNodeSuffix: getPartitionNode(config.devicePath, i + 1),
+      nandAudit,
     });
 
-    cursor += sectorCount;
+    prevEndSector = endSector;
+    // Advance cursor cleanly to next multiple of A after endExclusiveSector
+    cursor =
+      endExclusiveSector % masterAlignmentSectors === 0n
+        ? endExclusiveSector
+        : ((endExclusiveSector + masterAlignmentSectors - 1n) / masterAlignmentSectors) *
+          masterAlignmentSectors;
   }
 
-  const unallocatedUsableSectors = usableSectors > cursor ? usableSectors - cursor : 0n;
+  // Disk-level NAND cell / LBA format & QLC OP advisories
+  if (lbaSize === 512 && profile.supports4Kn.value) {
+    allViolations.push({
+      id: 'disk-512e-warning',
+      severity: 'warning',
+      scope: 'disk',
+      boundaryType: 'cell_4k',
+      title: 'Modo 512e activo en SSD con soporte 4Kn nativo',
+      detail: `${profile.modelName} soporta formato nativo 4096 B. Operar en 512e introduce emulación LBA en el FTL y eleva el riesgo de escrituras parciales sobre celdas físicas de 4 KiB.`,
+    });
+  }
+
+  if (profile.nandType.value === 'QLC' && clampedOp < 10) {
+    allViolations.push({
+      id: 'disk-qlc-low-op',
+      severity: 'warning',
+      scope: 'disk',
+      boundaryType: 'erase_block',
+      title: 'Over-Provisioning insuficiente para celdas QLC',
+      detail: `Con solo ${clampedOp}% OP en NAND QLC (4 bits/celda), el desgaste de Erase Blocks y la latencia de garbage collection aumentan notablemente. Sube el OP al 12%–20%.`,
+    });
+  }
+
+  const criticalCount = allViolations.filter((v) => v.severity === 'critical').length;
+  const warningCount = allViolations.filter((v) => v.severity === 'warning').length;
+  const overallStatus: NandValidationStatus =
+    criticalCount > 0 ? 'critical' : warningCount > 0 ? 'warning' : 'ok';
+
+  const anyBad4K = calculatedPartitions.some((p) => !p.nandAudit.aligned4KCell);
+  const anyBadPage = calculatedPartitions.some((p) => !p.nandAudit.alignedNandPage);
+  const anyBadPlane = calculatedPartitions.some((p) => !p.nandAudit.alignedMultiPlane);
+  const anyBadEB = calculatedPartitions.some(
+    (p) => !p.nandAudit.alignedEraseBlockStart || !p.nandAudit.alignedEraseBlockEnd
+  );
+  const anyBadStack = calculatedPartitions.some((p) => !p.nandAudit.alignedStackedPayload);
+  const anyBadGptOrOp = allViolations.some(
+    (v) => v.boundaryType === 'gpt_overlap' || v.boundaryType === 'op_intrusion'
+  );
+
+  const checkedBoundaries: NandBoundaryCheckSummary[] = [
+    {
+      id: 'cell_4k',
+      label: 'Celda / Bloque 4K',
+      sizeText: '4 KiB',
+      status: anyBad4K ? 'critical' : lbaSize === 512 && profile.supports4Kn.value ? 'warning' : 'ok',
+      detail: anyBad4K
+        ? 'Offset rompe frontera física de 4 KiB'
+        : lbaSize === 512 && profile.supports4Kn.value
+          ? 'Alineado a 4 KiB pero en modo 512e'
+          : '100% alineado a 4096 B',
+    },
+    {
+      id: 'nand_page',
+      label: 'Página NAND',
+      sizeText: `${profile.pageSizeKiB.value} KiB`,
+      status: anyBadPage ? 'critical' : 'ok',
+      detail: anyBadPage
+        ? `Corte detectado en página física de ${profile.pageSizeKiB.value} KiB`
+        : `Sin cortes en páginas de ${profile.pageSizeKiB.value} KiB`,
+    },
+    {
+      id: 'multi_plane',
+      label: 'Stripe Multi-Plane',
+      sizeText: `${Math.round(multiPlaneBytes / 1024)} KiB`,
+      status: anyBadPlane ? 'critical' : 'ok',
+      detail: anyBadPlane
+        ? `Desalineado respecto a ${planes} planos concurrentes`
+        : `Paralelismo de ${planes} planos intacto`,
+    },
+    {
+      id: 'erase_block',
+      label: 'Erase Block / Superblock',
+      sizeText: `${profile.eraseBlockMiB.value} MiB`,
+      status: anyBadEB ? 'critical' : profile.nandType.value === 'QLC' && clampedOp < 10 ? 'warning' : 'ok',
+      detail: anyBadEB
+        ? `Sector/offset interrumpe Erase Block de ${profile.eraseBlockMiB.value} MiB`
+        : `Todas las fronteras caen en múltiplos exactos de ${profile.eraseBlockMiB.value} MiB`,
+    },
+    {
+      id: 'stacked_layer',
+      label: 'Stack Apilado',
+      sizeText: `${stackedAlignmentMiB} MiB`,
+      status: anyBadStack ? 'critical' : 'ok',
+      detail: anyBadStack
+        ? 'Desplazamiento acumulado RAID/LVM/LUKS2 desalinea payload'
+        : stackedLayerHeaderOffsetBytes > 0n
+          ? `Cabeceras (${Math.round(Number(stackedLayerHeaderOffsetBytes) / 1024)} KiB) alineadas a EB`
+          : 'GPT directo sin desplazamiento de capas',
+    },
+    {
+      id: 'gpt_op',
+      label: 'GPT y Zona OP',
+      sizeText: `${calcOpText(clampedOp)}`,
+      status: anyBadGptOrOp ? 'critical' : 'ok',
+      detail: anyBadGptOrOp
+        ? 'Solapamiento GPT o invasión de reserva OP'
+        : 'Tablas GPT y cola OP protegidas',
+    },
+  ];
+
+  const nandValidation: NandValidationReport = {
+    overallStatus,
+    criticalCount,
+    warningCount,
+    eraseBlockBytes,
+    pageSizeBytes,
+    multiPlaneBytes,
+    checkedBoundaries,
+    violations: allViolations,
+    hasCustomOffsets,
+  };
+
+  const lastEndExclusive =
+    calculatedPartitions.length > 0
+      ? BigInt(calculatedPartitions[calculatedPartitions.length - 1].endSector) + 1n
+      : gptHeaderReservedSectors;
+  const unallocatedUsableSectors =
+    usableSectors > lastEndExclusive ? usableSectors - lastEndExclusive : 0n;
   const unallocatedUsableGiB = Number(unallocatedUsableSectors * lbaBig) / GIB;
 
-  // 5. Intermediate Layers & Filesystem Alignment Parameters
-  // Effective optimal_io_size: user override -> npwa/npwg -> physical multi-plane write stripe (clamped 64 KiB .. 1024 KiB)
-  const inferredOptIo = nextPowerOfTwo(
-    Math.min(1024 * 1024, Math.max(64 * 1024, pageSizeBytes * planes))
-  );
-  const rawOptIo = userOptIo || npwaBytes || npwgBytes || inferredOptIo;
-  // Ensure effectiveOptimalIoBytes is at least 4096 B and power-of-2 aligned up to masterAlignmentBytes
-  const effectiveOptimalIoBytes = Math.min(
-    masterAlignmentBytes,
-    Math.max(4096, nextPowerOfTwo(rawOptIo))
-  );
-
-  // RAID (mdadm): chunk size multiple of optimal_io_size (typically 128K - 512K)
-  const raidChunkKiB = Math.max(128, Math.min(1024, Math.round(effectiveOptimalIoBytes / 1024)));
-  const raidDataDisks =
-    !config.stack.raidMdadm
-      ? 1
-      : config.raidLevel === '1'
-        ? 1
-        : config.raidLevel === '10'
-          ? Math.max(1, Math.floor(config.raidDevices / 2))
-          : config.raidLevel === '5'
-            ? Math.max(1, config.raidDevices - 1)
-            : Math.max(1, config.raidDevices);
-
-  // Stacked alignment: LCM of Master Alignment A and full RAID stripe (chunk * N_data), capped at 64 MiB
-  const raidStripeBytes = config.stack.raidMdadm ? raidChunkKiB * 1024 * raidDataDisks : masterAlignmentBytes;
-  const stackedAlignmentBytes = Math.min(64 * MIB, Math.max(masterAlignmentBytes, lcm(masterAlignmentBytes, raidStripeBytes)));
-  const stackedAlignmentMiB = Math.max(1, Math.round(stackedAlignmentBytes / MIB));
-
-  // LUKS2: --align-payload in 512-byte sectors equivalent to stackedAlignment (or opt_io if larger)
-  const luksAlignBytes = Math.max(stackedAlignmentBytes, effectiveOptimalIoBytes);
-  const luksPayloadAlignSectors512 = Math.round(luksAlignBytes / 512);
-
-  // LVM: pvcreate --dataalignment multiple of optimal_io_size, RAID stripe, and A (in KiB)
-  const lvmDataAlignmentKiB = Math.max(1024, Math.round(stackedAlignmentBytes / 1024));
-  const lvmPhysicalExtentMiB = Math.min(64, Math.max(4, nextPowerOfTwo(stackedAlignmentMiB)));
+  // 6. Filesystem Alignment Parameters (using pre-calculated intermediate layer parameters)
 
   // Effective stripe unit for FS: mdadm chunk if RAID is active, otherwise effectiveOptimalIoBytes
   const fsStripeUnitBytes = config.stack.raidMdadm ? raidChunkKiB * 1024 : effectiveOptimalIoBytes;
@@ -407,12 +776,17 @@ export function calculateNvmeGeometry(
     gptHeaderReservedMiB,
     layers,
     partitions: calculatedPartitions,
+    nandValidation,
     unallocatedUsableSectors: unallocatedUsableSectors.toString(),
     unallocatedUsableGiB,
     overflowError,
     bashScript,
     fstabLines,
   };
+}
+
+function calcOpText(opPct: number): string {
+  return `${opPct}% OP`;
 }
 
 function buildBashScript(

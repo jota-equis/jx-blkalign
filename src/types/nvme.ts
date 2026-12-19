@@ -59,6 +59,71 @@ export interface PartitionSpec {
   sizeValue: number;
   unit: 'MiB' | 'GiB' | 'remaining';
   isEfi?: boolean;
+  /** Optional manual start sector override (in target LBA units) for auditing real-world or custom layouts */
+  customStartSector?: string;
+}
+
+export type NandValidationStatus = 'ok' | 'warning' | 'critical';
+
+export type NandBoundaryType =
+  | 'cell_4k'
+  | 'nand_page'
+  | 'multi_plane'
+  | 'erase_block'
+  | 'stacked_layer'
+  | 'gpt_overlap'
+  | 'op_intrusion';
+
+export interface NandBoundaryViolation {
+  id: string;
+  severity: 'critical' | 'warning';
+  scope: 'partition' | 'stack' | 'disk';
+  partitionId?: string;
+  partitionLabel?: string;
+  boundaryType: NandBoundaryType;
+  title: string;
+  detail: string;
+  offendingSector?: string;
+  offsetIntoEraseBlockKiB?: number;
+  suggestedStartSector?: string;
+}
+
+export interface PartitionNandAudit {
+  status: NandValidationStatus;
+  aligned4KCell: boolean;
+  alignedNandPage: boolean;
+  alignedMultiPlane: boolean;
+  alignedEraseBlockStart: boolean;
+  alignedEraseBlockEnd: boolean;
+  alignedStackedPayload: boolean;
+  startByteOffsetInEraseBlock: number;
+  endByteOffsetInEraseBlock: number;
+  eraseBlockIndexStart: number;
+  driftKiBToNextEraseBlock: number;
+  suggestedStartSector: string;
+  wasAutoPaddedFromMiB?: number;
+  hasCustomStart: boolean;
+  issues: NandBoundaryViolation[];
+}
+
+export interface NandBoundaryCheckSummary {
+  id: string;
+  label: string;
+  sizeText: string;
+  status: NandValidationStatus;
+  detail: string;
+}
+
+export interface NandValidationReport {
+  overallStatus: NandValidationStatus;
+  criticalCount: number;
+  warningCount: number;
+  eraseBlockBytes: number;
+  pageSizeBytes: number;
+  multiPlaneBytes: number;
+  checkedBoundaries: NandBoundaryCheckSummary[];
+  violations: NandBoundaryViolation[];
+  hasCustomOffsets: boolean;
 }
 
 export type StackOrder = 'raid-lvm-luks-fs' | 'raid-luks-lvm-fs';
@@ -110,6 +175,7 @@ export interface CalculatedPartition {
   alignedToA: boolean;
   typeCode: string;
   deviceNodeSuffix: string;
+  nandAudit: PartitionNandAudit;
 }
 
 export interface LayerParameters {
@@ -154,6 +220,7 @@ export interface GeometryCalculationResult {
   gptHeaderReservedMiB: number;
   layers: LayerParameters;
   partitions: CalculatedPartition[];
+  nandValidation: NandValidationReport;
   unallocatedUsableSectors: string;
   unallocatedUsableGiB: number;
   overflowError: string | null;

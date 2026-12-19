@@ -1,8 +1,10 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
+  Database,
   Plus,
+  RefreshCw,
   Search,
   SlidersHorizontal,
   Terminal,
@@ -13,14 +15,21 @@ import {
 } from 'lucide-react';
 import type { FilesystemType, OptimizerConfig, PartitionSpec } from '../types/nvme';
 import { NVME_PRESETS, parseNvmeIdNsOutput, type NvmePreset } from '../lib/nvmePresets';
+import { slugifySsdId, type CloudSsdCatalogEntry } from '../lib/firebaseClient';
 
 interface ConfigFormProps {
   config: OptimizerConfig;
   onChange: (next: OptimizerConfig) => void;
-  onLookup: () => void;
+  onLookup: (forceWebRefresh?: boolean) => void;
   onApplyPreset: (preset: NvmePreset) => void;
+  sharedCatalog: CloudSsdCatalogEntry[];
+  isLoadingCatalog: boolean;
+  onSelectCatalogEntry: (entry: CloudSsdCatalogEntry) => void;
+  onRefreshCatalog: () => void;
+  catalogHitNotice: string | null;
   isLookingUp: boolean;
   lookupError: string | null;
+  afterSection2Slot?: React.ReactNode;
 }
 
 const FILESYSTEMS: Array<{ value: FilesystemType; label: string; note: string }> = [
@@ -36,13 +45,86 @@ export function ConfigForm({
   onChange,
   onLookup,
   onApplyPreset,
+  sharedCatalog,
+  isLoadingCatalog,
+  onSelectCatalogEntry,
+  onRefreshCatalog,
+  catalogHitNotice,
   isLookingUp,
   lookupError,
+  afterSection2Slot,
 }: ConfigFormProps) {
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showIdNsParser, setShowIdNsParser] = useState(false);
   const [rawIdNsText, setRawIdNsText] = useState('');
   const [parserMessage, setParserMessage] = useState<string | null>(null);
+
+  // Autocomplete combobox state
+  const [isDropdownOpen, setIsDropdownOpen] = useState(false);
+  const [highlightedIdx, setHighlightedIdx] = useState(-1);
+  const comboboxRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (comboboxRef.current && !comboboxRef.current.contains(e.target as Node)) {
+        setIsDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  type SuggestionItem =
+    | { kind: 'cloud'; key: string; label: string; subtitle: string; entry: CloudSsdCatalogEntry }
+    | { kind: 'preset'; key: string; label: string; subtitle: string; preset: NvmePreset };
+
+  const suggestions = useMemo<SuggestionItem[]>(() => {
+    const q = config.modelQuery.trim().toLowerCase();
+    const tokens = q.split(/\s+/).filter(Boolean);
+    const seenSlugs = new Set<string>();
+    const items: SuggestionItem[] = [];
+
+    for (const entry of sharedCatalog) {
+      const haystack = `${entry.modelName} ${entry.profile.controller.value} ${entry.profile.nandVendor.value} ${entry.profile.nandType.value} ${entry.profile.nominalCapacityGB.value}GB`.toLowerCase();
+      if (tokens.length === 0 || tokens.every((t) => haystack.includes(t))) {
+        seenSlugs.add(entry.id);
+        items.push({
+          kind: 'cloud',
+          key: `cloud-${entry.id}`,
+          label: entry.modelName,
+          subtitle: `${entry.profile.controller.value} · ${entry.profile.nandType.value} · ${entry.profile.supports4Kn.value ? '4Kn' : '512e'} · ${entry.profile.nominalCapacityGB.value} GB`,
+          entry,
+        });
+      }
+    }
+
+    for (const preset of NVME_PRESETS) {
+      const slug = slugifySsdId(preset.modelQuery);
+      if (seenSlugs.has(slug)) continue;
+      const haystack = `${preset.modelQuery} ${preset.label} ${preset.subtitle} ${preset.profile.controller.value} ${preset.profile.nandType.value}`.toLowerCase();
+      if (tokens.length === 0 || tokens.every((t) => haystack.includes(t))) {
+        items.push({
+          kind: 'preset',
+          key: `preset-${preset.id}`,
+          label: preset.label,
+          subtitle: preset.subtitle,
+          preset,
+        });
+      }
+    }
+
+    return items.slice(0, 12);
+  }, [config.modelQuery, sharedCatalog]);
+
+  const handleSelectSuggestion = (item: SuggestionItem) => {
+    if (item.kind === 'cloud') {
+      onSelectCatalogEntry(item.entry);
+    } else {
+      onApplyPreset(item.preset);
+    }
+    setIsDropdownOpen(false);
+    setHighlightedIdx(-1);
+  };
 
   const update = <K extends keyof OptimizerConfig>(key: K, value: OptimizerConfig[K]) => {
     onChange({ ...config, [key]: value });
@@ -153,14 +235,16 @@ export function ConfigForm({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    onLookup();
+    setIsDropdownOpen(false);
+    onLookup(false);
   };
 
   return (
-    <form
-      onSubmit={handleSubmit}
-      className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-lg divide-y divide-slate-200 dark:divide-slate-800"
-    >
+    <div className="space-y-4">
+      <form
+        onSubmit={handleSubmit}
+        className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-lg divide-y divide-slate-200 dark:divide-slate-800"
+      >
       {/* Section 1: Model & Web Grounding */}
       <div className="p-5 space-y-4">
         <div className="flex items-center justify-between gap-2">
@@ -245,25 +329,168 @@ export function ConfigForm({
           </div>
         )}
 
-        {/* Model SKU input */}
-        <div>
-          <label
-            htmlFor="ssd-model"
-            className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
-          >
-            Modelo exacto del SSD / SKU
-          </label>
-          <div className="flex gap-2">
+        {/* Model SKU input with Shared DB Autocomplete Combobox */}
+        <div ref={comboboxRef} className="relative">
+          <div className="flex items-center justify-between gap-2 mb-1">
+            <label
+              htmlFor="ssd-model"
+              className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+            >
+              Modelo exacto del SSD / SKU
+            </label>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+              {sharedCatalog.length > 0
+                ? `${sharedCatalog.length} en BBDD compartida`
+                : 'Autocompletado BBDD'}
+            </span>
+          </div>
+
+          <div className="relative flex items-center">
             <input
               id="ssd-model"
               type="text"
+              role="combobox"
+              aria-expanded={isDropdownOpen}
+              aria-controls="ssd-catalog-listbox"
+              aria-autocomplete="list"
+              autoComplete="off"
               required
               value={config.modelQuery}
-              onChange={(e) => update('modelQuery', e.target.value)}
-              placeholder="Ej. Samsung 990 PRO 2TB, WD Black SN850X 1TB..."
-              className="flex-1 min-w-0 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#090D16] px-3 py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600"
+              onFocus={() => setIsDropdownOpen(true)}
+              onChange={(e) => {
+                update('modelQuery', e.target.value);
+                setIsDropdownOpen(true);
+                setHighlightedIdx(-1);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setIsDropdownOpen(true);
+                  setHighlightedIdx((prev) =>
+                    suggestions.length === 0 ? -1 : (prev + 1) % suggestions.length
+                  );
+                } else if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setIsDropdownOpen(true);
+                  setHighlightedIdx((prev) =>
+                    suggestions.length === 0
+                      ? -1
+                      : prev <= 0
+                        ? suggestions.length - 1
+                        : prev - 1
+                  );
+                } else if (e.key === 'Enter' && isDropdownOpen && highlightedIdx >= 0 && suggestions[highlightedIdx]) {
+                  e.preventDefault();
+                  handleSelectSuggestion(suggestions[highlightedIdx]);
+                } else if (e.key === 'Escape') {
+                  setIsDropdownOpen(false);
+                }
+              }}
+              placeholder="Busca o escribe modelo (ej. Samsung 990 PRO 2TB)..."
+              className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#090D16] pl-3 pr-9 py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600"
             />
+            <button
+              type="button"
+              aria-label={isDropdownOpen ? 'Cerrar lista de modelos' : 'Abrir buscador de modelos en BBDD'}
+              onClick={() => setIsDropdownOpen((v) => !v)}
+              className="absolute right-1.5 p-1.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+            >
+              {isDropdownOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+            </button>
           </div>
+
+          {isDropdownOpen && (
+            <div
+              id="ssd-catalog-listbox"
+              role="listbox"
+              className="absolute left-0 right-0 top-full mt-1 z-40 rounded-md bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 shadow-lg overflow-hidden"
+            >
+              <div className="px-3 py-1.5 bg-slate-50 dark:bg-[#0B101C] border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                <span className="inline-flex items-center gap-1.5">
+                  <Database className="w-3 h-3 text-blue-600 dark:text-blue-400" />
+                  <span>
+                    {isLoadingCatalog
+                      ? 'Consultando BBDD compartida...'
+                      : 'Coincidencias en BBDD compartida y referencias'}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={onRefreshCatalog}
+                  className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline cursor-pointer whitespace-nowrap"
+                >
+                  <RefreshCw className={`w-3 h-3 ${isLoadingCatalog ? 'animate-spin' : ''}`} />
+                  <span>Actualizar</span>
+                </button>
+              </div>
+
+              {suggestions.length === 0 ? (
+                <div className="p-3 text-xs text-slate-500 dark:text-slate-400">
+                  No existe aún en la BBDD compartida. Pulsa{' '}
+                  <strong className="font-medium text-slate-700 dark:text-slate-200">
+                    Buscar especificaciones y optimizar
+                  </strong>{' '}
+                  para consultarlo en TechPowerUp y añadirlo automáticamente.
+                </div>
+              ) : (
+                <ul className="max-h-60 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/80">
+                  {suggestions.map((item, idx) => {
+                    const isHighlighted = idx === highlightedIdx;
+                    return (
+                      <li
+                        key={item.key}
+                        role="option"
+                        aria-selected={isHighlighted}
+                        onMouseEnter={() => setHighlightedIdx(idx)}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          handleSelectSuggestion(item);
+                        }}
+                        className={`px-3 py-2 cursor-pointer transition-colors ${
+                          isHighlighted
+                            ? 'bg-blue-50 dark:bg-blue-950/50'
+                            : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                        }`}
+                      >
+                        <div className="flex items-baseline justify-between gap-2">
+                          <span className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">
+                            {item.label}
+                          </span>
+                          <span
+                            className={`text-[10px] font-medium shrink-0 ${
+                              item.kind === 'cloud'
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
+                            {item.kind === 'cloud' ? 'BBDD compartida' : 'Referencia'}
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                          {item.subtitle}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {catalogHitNotice && (
+            <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-emerald-700 dark:text-emerald-400">
+              <span>{catalogHitNotice}</span>
+              <button
+                type="button"
+                disabled={isLookingUp}
+                onClick={() => onLookup(true)}
+                className="text-blue-600 dark:text-blue-400 hover:underline font-medium cursor-pointer whitespace-nowrap"
+              >
+                Refrescar desde la web
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Device path & Nominal capacity */}
@@ -682,9 +909,12 @@ export function ConfigForm({
           </div>
         </div>
       </div>
+      </form>
+
+      {afterSection2Slot}
 
       {/* Section 3: Dynamic Partition Scheme */}
-      <div className="p-5 space-y-3">
+      <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-lg p-5 space-y-3">
         <div className="flex items-center justify-between gap-2">
           <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
             3. Esquema de Particiones
@@ -807,10 +1037,42 @@ export function ConfigForm({
                   <span>EFI/ESP</span>
                 </label>
               </div>
+
+              {/* Optional manual start sector for NAND boundary audit */}
+              <div className="flex items-center gap-2 pl-7 pt-0.5">
+                <label
+                  htmlFor={`custom-start-${part.id}`}
+                  className="text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap"
+                >
+                  Sector inicio:
+                </label>
+                <input
+                  id={`custom-start-${part.id}`}
+                  type="text"
+                  inputMode="numeric"
+                  value={part.customStartSector ?? ''}
+                  onChange={(e) =>
+                    updatePartition(part.id, {
+                      customStartSector: e.target.value.replace(/[^\d]/g, ''),
+                    })
+                  }
+                  placeholder="Auto (alineado A)"
+                  className="flex-1 min-w-0 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] px-2 py-1 text-[11px] font-mono tabular-nums text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                />
+                {part.customStartSector && (
+                  <button
+                    type="button"
+                    onClick={() => updatePartition(part.id, { customStartSector: '' })}
+                    className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap cursor-pointer"
+                  >
+                    Auto
+                  </button>
+                )}
+              </div>
             </div>
           ))}
         </div>
       </div>
-    </form>
+    </div>
   );
 }

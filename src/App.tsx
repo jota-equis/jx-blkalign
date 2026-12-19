@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { BookmarkPlus, Check, History, LogOut, Moon, Sun } from 'lucide-react';
+import { BookmarkPlus, Check, History, LogOut, MessageSquare, Minimize2, Moon, Sun } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type { NandCellType, OptimizerConfig, SavedOptimization, SsdHardwareProfile } from './types/nvme';
 import { DEFAULT_CONFIG, NVME_PRESETS, type NvmePreset } from './lib/nvmePresets';
@@ -12,9 +12,15 @@ import {
 } from './lib/googleDriveAuth';
 import {
   deleteCloudOptimization,
+  findSsdInSharedCatalogByModel,
+  incrementCatalogAnalysisCount,
+  loadSharedSsdCatalog,
   saveOptimizationToCloud,
+  saveSsdToSharedCatalog,
+  slugifySsdId,
   subscribeToCloudOptimizations,
   type CloudOptimizationRecord,
+  type CloudSsdCatalogEntry,
 } from './lib/firebaseClient';
 import {
   clearAllHistory,
@@ -22,6 +28,12 @@ import {
   loadHistory,
   saveHistoryEntry,
 } from './lib/localHistory';
+import {
+  buildAnonymousSsdStats,
+  loadLocalAnonCounts,
+  recordLocalAnonAnalysis,
+} from './lib/ssdAnalytics';
+import { useArchitectChat } from './hooks/useArchitectChat';
 import { ConfigForm } from './components/ConfigForm';
 import { HardwareSpecsCard } from './components/HardwareSpecsCard';
 import { NandGeometryDiagram } from './components/NandGeometryDiagram';
@@ -30,8 +42,10 @@ import { FilesystemTuningStudio } from './components/FilesystemTuningStudio';
 import { BenchmarkSimulator } from './components/BenchmarkSimulator';
 import { ScriptAndExportCard } from './components/ScriptAndExportCard';
 import { GeminiArchitectChat } from './components/GeminiArchitectChat';
-import { LiveTranslatorPanel } from './components/LiveTranslatorPanel';
+import { AnonymousStatsAside } from './components/AnonymousStatsAside';
 import { HistoryDrawer } from './components/HistoryDrawer';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { OfflineIndicator } from './components/OfflineIndicator';
 
 export default function App() {
   const [config, setConfig] = useState<OptimizerConfig>(DEFAULT_CONFIG);
@@ -54,12 +68,37 @@ export default function App() {
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [justSavedSnapshot, setJustSavedSnapshot] = useState(false);
 
+  // Shared SSD Catalog (cross-user Firestore autocomplete) & Anonymous Stats
+  const [sharedCatalog, setSharedCatalog] = useState<CloudSsdCatalogEntry[]>([]);
+  const [isLoadingCatalog, setIsLoadingCatalog] = useState(false);
+  const [catalogHitNotice, setCatalogHitNotice] = useState<string | null>(null);
+  const [localAnonCounts, setLocalAnonCounts] = useState<Record<string, number>>(() =>
+    loadLocalAnonCounts()
+  );
+
+  // Chat layout dock state (sidebar by default, can maximize into central main area)
+  const [isChatMaximized, setIsChatMaximized] = useState(false);
+
   // Firebase Auth & Google Drive OAuth state
   const [authReady, setAuthReady] = useState(false);
   const [googleUser, setGoogleUser] = useState<User | null>(null);
   const [hasDriveToken, setHasDriveToken] = useState(false);
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+
+  const refreshSharedCatalog = async () => {
+    setIsLoadingCatalog(true);
+    try {
+      const entries = await loadSharedSsdCatalog();
+      setSharedCatalog(entries);
+    } finally {
+      setIsLoadingCatalog(false);
+    }
+  };
+
+  useEffect(() => {
+    void refreshSharedCatalog();
+  }, []);
 
   useEffect(() => {
     const unsubscribe = initGoogleDriveAuth((user, hasToken) => {
@@ -104,6 +143,25 @@ export default function App() {
   };
 
   const calc = useMemo(() => calculateNvmeGeometry(config, profile), [config, profile]);
+  const architectChat = useArchitectChat(config, profile, calc, googleUser);
+  const anonymousStats = useMemo(
+    () => buildAnonymousSsdStats(profile, sharedCatalog, localAnonCounts),
+    [profile, sharedCatalog, localAnonCounts]
+  );
+
+  const handleToggleMaximizeChat = () => {
+    setIsChatMaximized((prev) => {
+      const next = !prev;
+      if (next) {
+        requestAnimationFrame(() => {
+          document
+            .getElementById('architect-chat')
+            ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+      }
+      return next;
+    });
+  };
 
   const handleGlobalSignIn = async () => {
     setIsSigningIn(true);
@@ -132,6 +190,7 @@ export default function App() {
 
   const handleApplyPreset = (preset: NvmePreset) => {
     setLookupError(null);
+    setCatalogHitNotice(null);
     const nextConfig: OptimizerConfig = {
       ...config,
       modelQuery: preset.modelQuery,
@@ -141,15 +200,72 @@ export default function App() {
     };
     setConfig(nextConfig);
     setProfile(preset.profile);
+    setLocalAnonCounts(recordLocalAnonAnalysis(preset.profile.modelName));
   };
 
-  const handleLookup = async () => {
+  const handleSelectProfileFromStats = (selectedProfile: SsdHardwareProfile) => {
+    setLookupError(null);
+    setCatalogHitNotice(null);
+    const nextConfig: OptimizerConfig = {
+      ...config,
+      modelQuery: selectedProfile.modelName,
+      nominalCapacityGB: String(selectedProfile.nominalCapacityGB.value),
+      exactTotalSectors: '',
+      lbaSize: selectedProfile.supports4Kn.value ? 4096 : 512,
+    };
+    setConfig(nextConfig);
+    setProfile(selectedProfile);
+    setLocalAnonCounts(recordLocalAnonAnalysis(selectedProfile.modelName));
+  };
+
+  const handleSelectCatalogEntry = (entry: CloudSsdCatalogEntry) => {
+    setLookupError(null);
+    const nextConfig: OptimizerConfig = {
+      ...config,
+      modelQuery: entry.modelName,
+      nominalCapacityGB: String(entry.profile.nominalCapacityGB.value),
+      exactTotalSectors: '',
+      lbaSize: entry.profile.supports4Kn.value ? 4096 : 512,
+    };
+    setConfig(nextConfig);
+    setProfile(entry.profile);
+    setCatalogHitNotice('✓ Autocompletado desde la BBDD compartida (consulta previa)');
+    setLocalAnonCounts(recordLocalAnonAnalysis(entry.modelName));
+
+    if (googleUser) {
+      void incrementCatalogAnalysisCount(googleUser, entry.id).then((nextCount) => {
+        if (nextCount !== null) {
+          setSharedCatalog((prev) =>
+            prev.map((e) => (e.id === entry.id ? { ...e, analysisCount: nextCount } : e))
+          );
+        }
+      });
+    }
+  };
+
+  const handleLookup = async (forceWebRefresh = false) => {
     const query = config.modelQuery.trim();
     if (!query) return;
     setIsLookingUp(true);
     setLookupError(null);
+    setCatalogHitNotice(null);
 
     try {
+      // Check shared Firestore catalog first unless user explicitly requested a fresh web lookup
+      if (!forceWebRefresh) {
+        const targetSlug = slugifySsdId(query);
+        const memoryHit = sharedCatalog.find((e) => e.id === targetSlug);
+        const dbHit = memoryHit ?? (await findSsdInSharedCatalogByModel(query));
+        if (dbHit) {
+          handleSelectCatalogEntry(dbHit);
+          if (!memoryHit) {
+            setSharedCatalog((prev) => [dbHit, ...prev.filter((e) => e.id !== dbHit.id)]);
+          }
+          setIsLookingUp(false);
+          return;
+        }
+      }
+
       const res = await fetch('/api/ssd-lookup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -169,11 +285,26 @@ export default function App() {
 
       const nextConfig: OptimizerConfig = {
         ...config,
+        modelQuery: foundProfile.modelName || config.modelQuery,
         nominalCapacityGB: config.nominalCapacityGB || String(foundProfile.nominalCapacityGB.value),
         lbaSize: foundProfile.supports4Kn.value ? 4096 : config.lbaSize,
       };
       setConfig(nextConfig);
       setHistoryEntries(saveHistoryEntry(nextConfig, foundProfile));
+      setLocalAnonCounts(recordLocalAnonAnalysis(foundProfile.modelName));
+
+      // Publish newly discovered SSD specs to shared Firestore catalog if authenticated
+      if (googleUser) {
+        try {
+          const savedEntry = await saveSsdToSharedCatalog(googleUser, foundProfile);
+          if (savedEntry) {
+            setSharedCatalog((prev) => [savedEntry, ...prev.filter((e) => e.id !== savedEntry.id)]);
+            setCatalogHitNotice('✓ Guardado en la BBDD compartida para futuros usuarios');
+          }
+        } catch (err) {
+          console.error('Error guardando SSD en el catálogo compartido:', err);
+        }
+      }
     } catch (err: any) {
       setLookupError(err?.message || 'No se pudieron consultar las especificaciones en la web.');
     } finally {
@@ -385,6 +516,8 @@ export default function App() {
               <span>Historial ({totalHistoryCount})</span>
             </button>
 
+            <PWAInstallButton />
+
             <button
               type="button"
               onClick={toggleTheme}
@@ -405,16 +538,75 @@ export default function App() {
           <aside className="w-full lg:w-[400px] xl:w-[420px] shrink-0">
             <ConfigForm
               config={config}
-              onChange={setConfig}
-              onLookup={handleLookup}
+              onChange={(next) => {
+                if (next.modelQuery !== config.modelQuery) {
+                  setCatalogHitNotice(null);
+                }
+                setConfig(next);
+              }}
+              onLookup={(forceWebRefresh) => void handleLookup(forceWebRefresh)}
               onApplyPreset={handleApplyPreset}
+              sharedCatalog={sharedCatalog}
+              isLoadingCatalog={isLoadingCatalog}
+              onSelectCatalogEntry={handleSelectCatalogEntry}
+              onRefreshCatalog={() => void refreshSharedCatalog()}
+              catalogHitNotice={catalogHitNotice}
               isLookingUp={isLookingUp}
               lookupError={lookupError}
+              afterSection2Slot={
+                <div className="space-y-4">
+                  {/* Arquitecto Linux Chat (docked in sidebar below Section 2, or dock notice when maximized) */}
+                  {!isChatMaximized ? (
+                    <GeminiArchitectChat
+                      chat={architectChat}
+                      isMaximized={false}
+                      onToggleMaximize={handleToggleMaximizeChat}
+                    />
+                  ) : (
+                    <div className="bg-white dark:bg-[#111827] border border-blue-500/40 dark:border-blue-500/40 rounded-lg px-4 py-3 flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <MessageSquare className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                            Arquitecto Linux Chat
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            Ampliado en la zona principal
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setIsChatMaximized(false)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Minimize2 className="w-3.5 h-3.5" />
+                        <span>Devolver</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Collapsible Anonymous Statistics Aside below Arquitecto Linux Chat */}
+                  <AnonymousStatsAside
+                    stats={anonymousStats}
+                    onSelectProfile={handleSelectProfileFromStats}
+                  />
+                </div>
+              }
             />
           </aside>
 
           {/* Main Results Viewport */}
           <div className="flex-1 min-w-0 w-full space-y-6">
+            {isChatMaximized && (
+              <GeminiArchitectChat
+                chat={architectChat}
+                isMaximized={true}
+                onToggleMaximize={handleToggleMaximizeChat}
+                onCloseToSidebar={() => setIsChatMaximized(false)}
+              />
+            )}
+
             <HardwareSpecsCard
               profile={profile}
               calc={calc}
@@ -425,7 +617,12 @@ export default function App() {
 
             <NandGeometryDiagram profile={profile} calc={calc} />
 
-            <PartitionMapAndTable config={config} calc={calc} />
+            <PartitionMapAndTable
+              config={config}
+              profile={profile}
+              calc={calc}
+              onChangeConfig={setConfig}
+            />
 
             <FilesystemTuningStudio
               config={config}
@@ -452,15 +649,6 @@ export default function App() {
                 setHasDriveToken(hasToken);
               }}
             />
-
-            <GeminiArchitectChat
-              config={config}
-              profile={profile}
-              calc={calc}
-              authUser={googleUser}
-            />
-
-            <LiveTranslatorPanel />
           </div>
         </div>
       </main>
@@ -497,6 +685,7 @@ export default function App() {
           }
         }}
       />
+      <OfflineIndicator />
     </div>
   );
 }

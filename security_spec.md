@@ -21,3 +21,8 @@
 10. **Value Poisoning / Size Overflow**: `create /users/alice/chatMessages/m1` with `text` > 8000 characters or invalid `role: "system"`.
 11. **Invalid Enum Injection**: `create /users/alice/optimizations/opt2` with `lbaSize: 2048` or `filesystem: "ntfs"`.
 12. **Blanket List Query Scraping**: `list /users` or `list /users/alice/optimizations` as `bob`.
+13. **Shared Catalog Shadow Field / PII Injection**: `create /ssdCatalog/samsung-990-pro-2tb` including ghost key `email: "a@b.com"` or `visibility: "private"`.
+14. **Shared Catalog Contributor Spoofing & Unauthorized Delete**: `create /ssdCatalog/wd-sn850x` as `alice` with `contributedByUid: "bob"`, or `delete /ssdCatalog/wd-sn850x` by any user.
+15. **Shared Catalog Cross-User Overwrite**: `update /ssdCatalog/wd-sn850x` as `bob` modifying spec fields (`tbw`, `controller`) when `contributedByUid == "alice"`.
+16. **Anonymous Counter Inflation / Tampering**: `update /ssdCatalog/wd-sn850x` attempting to jump `analysisCount` by +1000 or set negative/zero values instead of strictly `+1` (`existing().analysisCount + 1`).
+

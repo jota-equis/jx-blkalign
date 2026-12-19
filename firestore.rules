@@ -143,6 +143,109 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidSsdCatalogEntry(data) {
+      return data.keys().hasAll([
+          'visibility', 'contributedByUid', 'modelName', 'searchName',
+          'controller', 'controllerStatus', 'nandChannels', 'nandType',
+          'nandVendor', 'nandLayers', 'dieDensityGb', 'supports4Kn',
+          'supports4KnStatus', 'pageSizeKiB', 'planesPerDie', 'eraseBlockMiB',
+          'hasDram', 'dramSizeMB', 'tbw', 'nominalCapacityGB',
+          'defaultTotalSectors512', 'interfaceSpec', 'wafExpectation',
+          'sourceTitle', 'sourceUri', 'analysisCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'visibility', 'contributedByUid', 'modelName', 'searchName',
+          'controller', 'controllerStatus', 'nandChannels', 'nandType',
+          'nandVendor', 'nandLayers', 'dieDensityGb', 'supports4Kn',
+          'supports4KnStatus', 'pageSizeKiB', 'planesPerDie', 'eraseBlockMiB',
+          'hasDram', 'dramSizeMB', 'tbw', 'nominalCapacityGB',
+          'defaultTotalSectors512', 'interfaceSpec', 'wafExpectation',
+          'sourceTitle', 'sourceUri', 'analysisCount', 'createdAt', 'updatedAt'
+        ])
+        && data.visibility is string && data.visibility.size() >= 6 && data.visibility.size() <= 16
+        && data.visibility == 'public'
+        && data.contributedByUid is string && data.contributedByUid.size() >= 1 && data.contributedByUid.size() <= 128
+        && data.contributedByUid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.modelName is string && data.modelName.size() >= 2 && data.modelName.size() <= 140
+        && data.searchName is string && data.searchName.size() >= 2 && data.searchName.size() <= 140
+        && data.controller is string && data.controller.size() >= 1 && data.controller.size() <= 120
+        && data.controllerStatus is string && data.controllerStatus.size() >= 8 && data.controllerStatus.size() <= 16
+        && data.controllerStatus in ['verified', 'estimated']
+        && data.nandChannels is number && data.nandChannels >= 1 && data.nandChannels <= 32
+        && data.nandType is string && data.nandType.size() >= 3 && data.nandType.size() <= 20
+        && data.nandType in ['SLC', 'MLC', 'TLC', 'QLC', 'Desconocido']
+        && data.nandVendor is string && data.nandVendor.size() >= 1 && data.nandVendor.size() <= 64
+        && data.nandLayers is string && data.nandLayers.size() >= 1 && data.nandLayers.size() <= 80
+        && data.dieDensityGb is number && data.dieDensityGb >= 1 && data.dieDensityGb <= 32768
+        && data.supports4Kn is bool
+        && data.supports4KnStatus is string && data.supports4KnStatus.size() >= 8 && data.supports4KnStatus.size() <= 16
+        && data.supports4KnStatus in ['verified', 'estimated']
+        && data.pageSizeKiB is number && data.pageSizeKiB >= 4 && data.pageSizeKiB <= 64
+        && data.planesPerDie is number && data.planesPerDie >= 1 && data.planesPerDie <= 16
+        && data.eraseBlockMiB is number && data.eraseBlockMiB >= 1 && data.eraseBlockMiB <= 64
+        && data.hasDram is bool
+        && data.dramSizeMB is string && data.dramSizeMB.size() >= 1 && data.dramSizeMB.size() <= 64
+        && data.tbw is number && data.tbw >= 0 && data.tbw <= 1000000
+        && data.nominalCapacityGB is number && data.nominalCapacityGB >= 1 && data.nominalCapacityGB <= 100000
+        && data.defaultTotalSectors512 is string && data.defaultTotalSectors512.size() >= 1 && data.defaultTotalSectors512.size() <= 32
+        && data.interfaceSpec is string && data.interfaceSpec.size() >= 1 && data.interfaceSpec.size() <= 80
+        && data.wafExpectation is string && data.wafExpectation.size() >= 1 && data.wafExpectation.size() <= 500
+        && data.sourceTitle is string && data.sourceTitle.size() <= 160
+        && data.sourceUri is string && data.sourceUri.size() <= 300
+        && data.analysisCount is number && data.analysisCount >= 1 && data.analysisCount <= 10000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection: /ssdCatalog/{ssdId} (Shared non-PII SSD specs & anonymous analysis counter) ---
+    match /ssdCatalog/{ssdId} {
+      allow get: if isValidId(ssdId) && resource.data.visibility == 'public';
+      allow list: if resource.data.visibility == 'public';
+      allow create: if isVerified()
+        && isValidId(ssdId)
+        && isValidSsdCatalogEntry(incoming())
+        && incoming().contributedByUid == request.auth.uid
+        && incoming().analysisCount == 1
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && userProfileExists(request.auth.uid);
+      allow update: if isVerified()
+        && isValidId(ssdId)
+        && isValidSsdCatalogEntry(incoming())
+        && incoming().contributedByUid == existing().contributedByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Original contributor updates verified specs and increments count by 0 or 1
+          (
+            existing().contributedByUid == request.auth.uid
+            && (
+              (!('analysisCount' in existing()) && incoming().analysisCount == 1)
+              || ('analysisCount' in existing() && incoming().analysisCount >= existing().analysisCount && incoming().analysisCount <= existing().analysisCount + 1)
+            )
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'modelName', 'searchName', 'controller', 'controllerStatus',
+              'nandChannels', 'nandType', 'nandVendor', 'nandLayers',
+              'dieDensityGb', 'supports4Kn', 'supports4KnStatus', 'pageSizeKiB',
+              'planesPerDie', 'eraseBlockMiB', 'hasDram', 'dramSizeMB',
+              'tbw', 'nominalCapacityGB', 'defaultTotalSectors512', 'interfaceSpec',
+              'wafExpectation', 'sourceTitle', 'sourceUri', 'analysisCount', 'updatedAt'
+            ])
+          )
+          ||
+          // Action 2: Any verified user increments the anonymous analysisCount by strictly +1
+          (
+            (
+              (!('analysisCount' in existing()) && incoming().analysisCount == 2)
+              || ('analysisCount' in existing() && incoming().analysisCount == existing().analysisCount + 1)
+            )
+            && incoming().diff(existing()).affectedKeys().hasOnly(['analysisCount', 'updatedAt'])
+          )
+        )
+        && userProfileExists(request.auth.uid);
+      allow delete: if false;
+    }
+
     // --- Collection: /users/{userId} (PII strictly isolated to owner) ---
     match /users/{userId} {
       allow get: if isOwner(userId) && isValidId(userId);

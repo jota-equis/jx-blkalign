@@ -458,3 +458,313 @@ export async function clearCloudChatMessages(uid: string): Promise<void> {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
+
+// -----------------------------------------------------------------------------
+// Shared Public SSD Catalog (/ssdCatalog/{ssdId}) — Cross-User Autocomplete
+// -----------------------------------------------------------------------------
+export interface CloudSsdCatalogEntry {
+  id: string;
+  modelName: string;
+  searchName: string;
+  analysisCount: number;
+  updatedAt: string;
+  profile: SsdHardwareProfile;
+}
+
+export function slugifySsdId(raw: string): string {
+  const slug = raw
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 120);
+  return slug.length >= 2 ? slug : 'nvme-ssd';
+}
+
+function normalizeCatalogNandType(raw: unknown): SsdHardwareProfile['nandType']['value'] {
+  const s = String(raw || '').toUpperCase();
+  if (s === 'SLC' || s === 'MLC' || s === 'TLC' || s === 'QLC') return s;
+  return 'TLC';
+}
+
+function buildWarningsFromProfileData(
+  nandType: SsdHardwareProfile['nandType']['value'],
+  hasDram: boolean,
+  supports4Kn: boolean
+): SsdHardwareProfile['warnings'] {
+  const warnings: SsdHardwareProfile['warnings'] = [];
+  if (nandType === 'QLC') {
+    warnings.push({
+      severity: 'critical',
+      title: 'Memoria QLC detectada (alto WAF potencial)',
+      detail:
+        'Las celdas QLC (4 bits/celda) presentan menor resistencia P/E y mayor latencia fuera de la caché pSLC. Se recomienda un Over-Provisioning mínimo del 15%–20%, evitar discard síncrono y alinear estrictamente al Superblock.',
+    });
+  }
+  if (!hasDram) {
+    warnings.push({
+      severity: 'warning',
+      title: 'Arquitectura DRAM-less / HMB',
+      detail:
+        'Sin caché DRAM dedicada, las escrituras aleatorias intensivas generan más tráfico en la tabla FTL (Host Memory Buffer). Mantén OP >= 10% y asegúrate de que el kernel Linux tenga HMB habilitado.',
+    });
+  }
+  if (!supports4Kn) {
+    warnings.push({
+      severity: 'warning',
+      title: 'Sin soporte confirmado de formato nativo 4Kn',
+      detail:
+        'Esta unidad puede no exponer un LBA Format (lbaf) de 4096 B en nvme id-ns. Verifica con "nvme id-ns -H" antes de ejecutar nvme format.',
+    });
+  }
+  warnings.push({
+    severity: 'info',
+    title: 'Perfil cargado desde la BBDD compartida',
+    detail:
+      'Datos recuperados de una consulta previa verificada en la base de datos compartida (sin nueva búsqueda web). Puedes pulsar "Actualizar desde la web" si deseas volver a consultar las especificaciones.',
+  });
+  return warnings;
+}
+
+function docDataToCatalogEntry(id: string, data: Record<string, any>): CloudSsdCatalogEntry {
+  const nandType = normalizeCatalogNandType(data.nandType);
+  const hasDram = Boolean(data.hasDram);
+  const supports4Kn = Boolean(data.supports4Kn);
+  const updatedAt = toIsoDate(data.updatedAt);
+  const sourceTitle = String(data.sourceTitle ?? '').trim();
+  const sourceUri = String(data.sourceUri ?? '').trim();
+  const sources = sourceUri
+    ? [{ title: sourceTitle || sourceUri, uri: sourceUri }]
+    : [];
+
+  const profile: SsdHardwareProfile = {
+    modelName: String(data.modelName ?? id),
+    controller: {
+      value: String(data.controller ?? 'Controladora NVMe'),
+      status: data.controllerStatus === 'verified' ? 'verified' : 'estimated',
+      note: 'Recuperado de BBDD compartida',
+    },
+    nandChannels: {
+      value: Math.min(32, Math.max(1, Number(data.nandChannels ?? 8))),
+      status: data.controllerStatus === 'verified' ? 'verified' : 'estimated',
+    },
+    nandType: {
+      value: nandType,
+      status: data.controllerStatus === 'verified' ? 'verified' : 'estimated',
+    },
+    nandVendor: {
+      value: String(data.nandVendor ?? 'Fabricante NAND 3D'),
+      status: data.controllerStatus === 'verified' ? 'verified' : 'estimated',
+    },
+    nandLayers: {
+      value: String(data.nandLayers ?? '176-layer 3D NAND'),
+      status: data.controllerStatus === 'verified' ? 'verified' : 'estimated',
+    },
+    dieDensityGb: {
+      value: Math.max(1, Number(data.dieDensityGb ?? 512)),
+      status: 'estimated',
+    },
+    supports4Kn: {
+      value: supports4Kn,
+      status: data.supports4KnStatus === 'verified' ? 'verified' : 'estimated',
+    },
+    pageSizeKiB: {
+      value: Math.min(64, Math.max(4, Number(data.pageSizeKiB ?? 16))),
+      status: 'estimated',
+    },
+    planesPerDie: {
+      value: Math.min(16, Math.max(1, Number(data.planesPerDie ?? 4))),
+      status: 'estimated',
+    },
+    eraseBlockMiB: {
+      value: Math.min(64, Math.max(1, Number(data.eraseBlockMiB ?? 8))),
+      status: 'estimated',
+    },
+    hasDram: {
+      value: hasDram,
+      status: data.controllerStatus === 'verified' ? 'verified' : 'estimated',
+    },
+    dramSizeMB: {
+      value: String(data.dramSizeMB ?? (hasDram ? '1024 MB DDR4' : 'HMB (DRAM-less)')),
+      status: data.controllerStatus === 'verified' ? 'verified' : 'estimated',
+    },
+    tbw: {
+      value: Math.max(0, Number(data.tbw ?? 600)),
+      status: data.controllerStatus === 'verified' ? 'verified' : 'estimated',
+    },
+    nominalCapacityGB: {
+      value: Math.max(1, Number(data.nominalCapacityGB ?? 1000)),
+      status: 'verified',
+    },
+    defaultTotalSectors512: {
+      value: String(data.defaultTotalSectors512 ?? '1953525168'),
+      status: 'estimated',
+    },
+    interfaceSpec: {
+      value: String(data.interfaceSpec ?? 'PCIe 4.0 x4, NVMe'),
+      status: data.controllerStatus === 'verified' ? 'verified' : 'estimated',
+    },
+    wafExpectation: String(
+      data.wafExpectation ??
+        'WAF esperado ~1.1x–1.4x con alineación a Superblock y 10% OP estático.'
+    ),
+    warnings: buildWarningsFromProfileData(nandType, hasDram, supports4Kn),
+    sources,
+    lookedUpAt: updatedAt,
+  };
+
+  return {
+    id,
+    modelName: profile.modelName,
+    searchName: String(data.searchName ?? profile.modelName.toLowerCase()),
+    analysisCount: Math.max(1, Math.round(Number(data.analysisCount ?? 1))),
+    updatedAt,
+    profile,
+  };
+}
+
+export async function loadSharedSsdCatalog(): Promise<CloudSsdCatalogEntry[]> {
+  try {
+    const q = query(
+      collection(db, 'ssdCatalog'),
+      where('visibility', '==', 'public'),
+      limit(60)
+    );
+    const snap = await getDocs(q);
+    const list = snap.docs.map((d) => docDataToCatalogEntry(d.id, d.data()));
+    list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return list;
+  } catch (error) {
+    console.warn('No se pudo cargar el catálogo compartido de SSDs:', error);
+    return [];
+  }
+}
+
+export async function findSsdInSharedCatalogByModel(
+  modelQuery: string
+): Promise<CloudSsdCatalogEntry | null> {
+  const ssdId = slugifySsdId(modelQuery);
+  try {
+    const snap = await getDoc(doc(db, 'ssdCatalog', ssdId));
+    if (!snap.exists()) return null;
+    return docDataToCatalogEntry(snap.id, snap.data());
+  } catch {
+    return null;
+  }
+}
+
+export async function saveSsdToSharedCatalog(
+  user: User,
+  profile: SsdHardwareProfile
+): Promise<CloudSsdCatalogEntry | null> {
+  await ensureUserProfile(user);
+  const modelName = clampStr(profile.modelName, 140, 'NVMe SSD');
+  if (modelName.length < 2) return null;
+
+  const ssdId = slugifySsdId(modelName);
+  const path = `ssdCatalog/${ssdId}`;
+  const ref = doc(db, 'ssdCatalog', ssdId);
+
+  const firstSource = profile.sources?.[0];
+  const basePayload = {
+    modelName,
+    searchName: clampStr(modelName.toLowerCase(), 140, 'nvme ssd'),
+    controller: clampStr(profile.controller.value, 120, 'Controladora NVMe'),
+    controllerStatus: profile.controller.status === 'verified' ? 'verified' : 'estimated',
+    nandChannels: Math.min(32, Math.max(1, Math.round(Number(profile.nandChannels.value) || 8))),
+    nandType: normalizeCatalogNandType(profile.nandType.value),
+    nandVendor: clampStr(profile.nandVendor.value, 64, 'Fabricante NAND'),
+    nandLayers: clampStr(profile.nandLayers.value, 80, '3D NAND'),
+    dieDensityGb: Math.min(32768, Math.max(1, Math.round(Number(profile.dieDensityGb.value) || 512))),
+    supports4Kn: Boolean(profile.supports4Kn.value),
+    supports4KnStatus: profile.supports4Kn.status === 'verified' ? 'verified' : 'estimated',
+    pageSizeKiB: Math.min(64, Math.max(4, Math.round(Number(profile.pageSizeKiB.value) || 16))),
+    planesPerDie: Math.min(16, Math.max(1, Math.round(Number(profile.planesPerDie.value) || 4))),
+    eraseBlockMiB: Math.min(64, Math.max(1, Math.round(Number(profile.eraseBlockMiB.value) || 8))),
+    hasDram: Boolean(profile.hasDram.value),
+    dramSizeMB: clampStr(profile.dramSizeMB.value, 64, profile.hasDram.value ? '1024 MB' : 'HMB (DRAM-less)'),
+    tbw: Math.min(1000000, Math.max(0, Math.round(Number(profile.tbw.value) || 600))),
+    nominalCapacityGB: Math.min(
+      100000,
+      Math.max(1, Math.round(Number(profile.nominalCapacityGB.value) || 1000))
+    ),
+    defaultTotalSectors512: clampStr(profile.defaultTotalSectors512.value, 32, '1953525168'),
+    interfaceSpec: clampStr(profile.interfaceSpec.value, 80, 'PCIe 4.0 x4, NVMe'),
+    wafExpectation: clampStr(
+      profile.wafExpectation,
+      500,
+      'WAF esperado ~1.1x–1.4x con alineación a Superblock y 10% OP estático.'
+    ),
+    sourceTitle: clampStr(firstSource?.title, 160, ''),
+    sourceUri: clampStr(firstSource?.uri, 300, ''),
+  };
+
+  try {
+    const existingSnap = await getDoc(ref);
+    let nextCount = 1;
+    if (!existingSnap.exists()) {
+      await setDoc(ref, {
+        visibility: 'public',
+        contributedByUid: user.uid,
+        ...basePayload,
+        analysisCount: 1,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const existingData = existingSnap.data();
+      const prevCount = typeof existingData?.analysisCount === 'number' ? existingData.analysisCount : null;
+      if (existingData?.contributedByUid === user.uid) {
+        nextCount = prevCount !== null ? prevCount + 1 : 1;
+        await updateDoc(ref, {
+          ...basePayload,
+          analysisCount: nextCount,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        // Action 2: Increment only the anonymous analysis counter by +1
+        nextCount = prevCount !== null ? prevCount + 1 : 2;
+        await updateDoc(ref, {
+          analysisCount: nextCount,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+    return {
+      id: ssdId,
+      modelName,
+      searchName: basePayload.searchName,
+      analysisCount: nextCount,
+      updatedAt: new Date().toISOString(),
+      profile,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function incrementCatalogAnalysisCount(
+  user: User,
+  ssdId: string
+): Promise<number | null> {
+  await ensureUserProfile(user);
+  const safeId = slugifySsdId(ssdId);
+  const ref = doc(db, 'ssdCatalog', safeId);
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    const prevCount = typeof data?.analysisCount === 'number' ? data.analysisCount : null;
+    const nextCount = prevCount !== null ? prevCount + 1 : 2;
+    await updateDoc(ref, {
+      analysisCount: nextCount,
+      updatedAt: serverTimestamp(),
+    });
+    return nextCount;
+  } catch {
+    return null;
+  }
+}
+
+

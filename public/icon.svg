@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F172A" />
+      <stop offset="100%" stop-color="#090D16" />
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2563EB" />
+      <stop offset="100%" stop-color="#3B82F6" />
+    </linearGradient>
+  </defs>
+  <!-- Background canvas -->
+  <rect width="512" height="512" rx="96" fill="url(#bg)" />
+  <!-- Subtle technical grid border -->
+  <rect x="44" y="44" width="424" height="424" rx="68" fill="none" stroke="#1E293B" stroke-width="6" />
+  <!-- Stylized NVMe M.2 module aligned to grid -->
+  <g transform="translate(88, 152)">
+    <!-- PCB body -->
+    <rect x="0" y="0" width="336" height="208" rx="18" fill="#111827" stroke="#3B82F6" stroke-width="10" />
+    <!-- M-key connector notch -->
+    <rect x="0" y="138" width="28" height="22" rx="4" fill="#090D16" />
+    <!-- Gold contact fingers (left edge) -->
+    <g fill="#F59E0B">
+      <rect x="8" y="24" width="22" height="12" rx="2" />
+      <rect x="8" y="48" width="22" height="12" rx="2" />
+      <rect x="8" y="72" width="22" height="12" rx="2" />
+      <rect x="8" y="96" width="22" height="12" rx="2" />
+      <rect x="8" y="172" width="22" height="12" rx="2" />
+    </g>
+    <!-- Controller die -->
+    <rect x="64" y="46" width="76" height="116" rx="10" fill="url(#accent)" />
+    <rect x="78" y="64" width="48" height="10" rx="4" fill="#DBEAFE" fill-opacity="0.9" />
+    <rect x="78" y="86" width="36" height="8" rx="4" fill="#93C5FD" fill-opacity="0.7" />
+    <rect x="78" y="106" width="48" height="8" rx="4" fill="#93C5FD" fill-opacity="0.7" />
+    <rect x="78" y="132" width="26" height="12" rx="4" fill="#0F172A" fill-opacity="0.55" />
+    <!-- Aligned NAND Erase Block cells -->
+    <g fill="#10B981">
+      <rect x="166" y="46" width="60" height="52" rx="8" />
+      <rect x="238" y="46" width="60" height="52" rx="8" fill="#0EA5E9" />
+      <rect x="166" y="110" width="60" height="52" rx="8" fill="#0EA5E9" />
+      <rect x="238" y="110" width="60" height="52" rx="8" fill="#10B981" />
+    </g>
+    <!-- Alignment boundary tick lines -->
+    <line x1="166" y1="22" x2="298" y2="22" stroke="#64748B" stroke-width="6" stroke-linecap="round" />
+    <line x1="166" y1="186" x2="298" y2="186" stroke="#F59E0B" stroke-width="6" stroke-linecap="round" stroke-dasharray="16 10" />
+  </g>
+</svg>

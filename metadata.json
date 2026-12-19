@@ -1,6 +1,6 @@
 {
   "name": "NVMe Alignment & Geometry Optimizer",
   "description": "Calcula la alineación física NAND, el particionamiento exacto GPT/LVM/LUKS2/RAID y scripts Bash reproducibles para discos NVMe en Linux con búsqueda web verificada.",
-  "requestFramePermissions": ["microphone"],
+  "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

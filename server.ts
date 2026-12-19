@@ -1,10 +1,8 @@
 import 'dotenv/config';
-import http from 'http';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { WebSocketServer, type WebSocket } from 'ws';
-import { GoogleGenAI, Modality, type LiveServerMessage } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
 import type {
   GroundingSource,
   NandCellType,
@@ -36,19 +34,6 @@ function getGeminiClient(): GoogleGenAI {
     },
   });
 }
-
-// Dedicated module-scope v1beta Live API client (required for BidiGenerateContent in @google/genai 3.x)
-const liveAi = process.env.GEMINI_API_KEY
-  ? new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
-      apiVersion: 'v1beta',
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    })
-  : null;
 
 function normalizeStatus(status: unknown): SpecConfidence {
   return status === 'verified' ? 'verified' : 'estimated';
@@ -441,161 +426,7 @@ ${contextSummary || 'Sin perfil cargado.'}`;
   }
 });
 
-// -----------------------------------------------------------------------------
-// 3. Real-Time Speech-to-Speech Translation WebSocket Bridge (gemini-4-live-translate)
-// -----------------------------------------------------------------------------
-const ALLOWED_LANGS = new Set(['es', 'en', 'de', 'fr', 'pt', 'it', 'ja', 'ko', 'zh']);
-const ALLOWED_VOICES = new Set(['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']);
-
-function setupLiveTranslationWs(server: http.Server) {
-  const wss = new WebSocketServer({ noServer: true });
-
-  server.on('upgrade', (request, socket, head) => {
-    try {
-      const url = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
-      if (url.pathname === '/ws/live-translate') {
-        wss.handleUpgrade(request, socket, head, (ws) => {
-          wss.emit('connection', ws, request, url);
-        });
-      }
-    } catch {
-      socket.destroy();
-    }
-  });
-
-  wss.on('connection', async (clientWs: WebSocket, _req: http.IncomingMessage, url: URL) => {
-    const rawLang = url.searchParams.get('targetLang') || 'en';
-    const targetLanguageCode = ALLOWED_LANGS.has(rawLang) ? rawLang : 'en';
-    const rawVoice = url.searchParams.get('voiceName') || '';
-    const voiceName = ALLOWED_VOICES.has(rawVoice) ? rawVoice : '';
-
-    if (!liveAi) {
-      clientWs.send(
-        JSON.stringify({
-          error: 'GEMINI_API_KEY no está configurada en el servidor para Live Translation.',
-        })
-      );
-      clientWs.close();
-      return;
-    }
-
-    let closed = false;
-    let session: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
-
-    try {
-      const liveConfig: Record<string, any> = {
-        responseModalities: [Modality.AUDIO],
-        inputAudioTranscription: {},
-        outputAudioTranscription: {},
-        translationConfig: {
-          targetLanguageCode,
-          echoTargetLanguage: false,
-        },
-      };
-
-      if (voiceName) {
-        liveConfig.speechConfig = {
-          voiceConfig: {
-            prebuiltVoiceConfig: { voiceName },
-          },
-        };
-      }
-
-      session = await liveAi.live.connect({
-        model: 'gemini-4-live-translate',
-        config: liveConfig,
-        callbacks: {
-          onopen: () => {
-            if (!closed && clientWs.readyState === 1) {
-              clientWs.send(JSON.stringify({ status: 'connected', targetLanguageCode }));
-            }
-          },
-          onmessage: (message: LiveServerMessage) => {
-            if (closed || clientWs.readyState !== 1) return;
-            const content = message.serverContent;
-            if (content?.inputTranscription?.text) {
-              clientWs.send(
-                JSON.stringify({ inputTranscript: content.inputTranscription.text })
-              );
-            }
-            if (content?.outputTranscription?.text) {
-              clientWs.send(
-                JSON.stringify({ outputTranscript: content.outputTranscription.text })
-              );
-            }
-            for (const part of content?.modelTurn?.parts ?? []) {
-              if (part.inlineData?.data) {
-                clientWs.send(JSON.stringify({ audio: part.inlineData.data }));
-              }
-            }
-            if (content?.interrupted) {
-              clientWs.send(JSON.stringify({ interrupted: true }));
-            }
-          },
-          onerror: (err: any) => {
-            if (!closed && clientWs.readyState === 1) {
-              clientWs.send(
-                JSON.stringify({
-                  error: err?.message || 'Error en la sesión de Gemini Live Translate.',
-                })
-              );
-            }
-          },
-          onclose: () => {
-            if (!closed && clientWs.readyState === 1) {
-              clientWs.send(JSON.stringify({ status: 'closed' }));
-              clientWs.close();
-            }
-          },
-        },
-      });
-    } catch (err: any) {
-      console.error('Error conectando a gemini-4-live-translate:', err);
-      if (clientWs.readyState === 1) {
-        clientWs.send(
-          JSON.stringify({
-            error:
-              err?.message ||
-              'No se pudo iniciar la sesión de traducción en tiempo real con Gemini Live API.',
-          })
-        );
-        clientWs.close();
-      }
-      return;
-    }
-
-    clientWs.on('message', (rawData) => {
-      if (closed || !session) return;
-      try {
-        const payload = JSON.parse(rawData.toString());
-        if (typeof payload.audio === 'string' && payload.audio.length > 0) {
-          session.sendRealtimeInput({
-            audio: {
-              data: payload.audio,
-              mimeType: 'audio/pcm;rate=16000',
-            },
-          });
-        }
-      } catch {
-        // ignore malformed frames
-      }
-    });
-
-    clientWs.on('close', () => {
-      closed = true;
-      try {
-        session?.close();
-      } catch {
-        // ignore close errors
-      }
-    });
-  });
-}
-
 async function startServer() {
-  const server = http.createServer(app);
-  setupLiveTranslationWs(server);
-
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -611,7 +442,7 @@ async function startServer() {
     });
   }
 
-  server.listen(PORT, '0.0.0.0', () => {
+  app.listen(PORT, '0.0.0.0', () => {
     console.log(`NVMe Alignment & Geometry Optimizer listening on http://0.0.0.0:${PORT}`);
   });
 }
