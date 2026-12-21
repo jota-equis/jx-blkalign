@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { BookmarkPlus, Check, History, LogOut, MessageSquare, Minimize2, Moon, Sun } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type { NandCellType, OptimizerConfig, SavedOptimization, SsdHardwareProfile } from './types/nvme';
@@ -67,6 +67,13 @@ export default function App() {
   const [cloudEntries, setCloudEntries] = useState<CloudOptimizationRecord[]>([]);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [justSavedSnapshot, setJustSavedSnapshot] = useState(false);
+  const snapshotTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (snapshotTimerRef.current !== null) window.clearTimeout(snapshotTimerRef.current);
+    };
+  }, []);
 
   // Shared SSD Catalog (cross-user Firestore autocomplete) & Anonymous Stats
   const [sharedCatalog, setSharedCatalog] = useState<CloudSsdCatalogEntry[]>([]);
@@ -245,7 +252,7 @@ export default function App() {
 
   const handleLookup = async (forceWebRefresh = false) => {
     const query = config.modelQuery.trim();
-    if (!query) return;
+    if (!query || isLookingUp) return;
     setIsLookingUp(true);
     setLookupError(null);
     setCatalogHitNotice(null);
@@ -322,10 +329,15 @@ export default function App() {
       }
     }
     setJustSavedSnapshot(true);
-    setTimeout(() => setJustSavedSnapshot(false), 1800);
+    if (snapshotTimerRef.current !== null) window.clearTimeout(snapshotTimerRef.current);
+    snapshotTimerRef.current = window.setTimeout(() => setJustSavedSnapshot(false), 1800);
   };
 
   const handleLoadCloudEntry = (entry: CloudOptimizationRecord) => {
+    setLookupError(null);
+    setCatalogHitNotice(null);
+    const raidMatch = entry.stackSummary.match(/RAID(10|5|1|0)/);
+    const parsedRaidLevel = (raidMatch ? raidMatch[1] : config.raidLevel) as OptimizerConfig['raidLevel'];
     const stackFlags = {
       gptPure: entry.stackSummary === 'GPT',
       raidMdadm: entry.stackSummary.includes('RAID'),
@@ -342,6 +354,7 @@ export default function App() {
       filesystem: entry.filesystem,
       opPercent: entry.opPercent,
       stack: stackFlags,
+      raidLevel: parsedRaidLevel,
     }));
     setProfile((prev) => ({
       ...prev,

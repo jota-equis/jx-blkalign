@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   Check,
@@ -31,6 +31,12 @@ import {
   resolveTuningConfig,
   type TuningParameterDef,
 } from '../lib/filesystemTuning';
+import { copyToClipboard, downloadBlob } from '../lib/browserUtils';
+import {
+  getPartitionNode,
+  sanitizeMountPoint,
+  sanitizeSafeIdentifier,
+} from '../lib/sanitize';
 
 interface FilesystemTuningStudioProps {
   config: OptimizerConfig;
@@ -154,12 +160,24 @@ export function FilesystemTuningStudio({
 }: FilesystemTuningStudioProps) {
   const [activeTab, setActiveTab] = useState<StudioTab>('mkfs');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const tuning = useMemo(() => resolveTuningConfig(config), [config]);
 
   const catalog = useMemo(
     () => getFilesystemParameterCatalog(config.filesystem, config, profile, calc.layers),
     [config, profile, calc.layers]
+  );
+
+  const fsParamMap = useMemo(
+    () => new Map(catalog.filter((p) => p.scope === 'fs').map((p) => [p.id, p])),
+    [catalog]
   );
 
   const fsRecommended = useMemo(
@@ -258,9 +276,9 @@ export function FilesystemTuningStudio({
 
   const previewTarget = useMemo(() => {
     const firstData = calc.partitions.find((p) => !p.isEfi);
-    const safeName = (firstData?.name || 'data').replace(/[^a-zA-Z0-9_]/g, '_');
-    const mountPoint = firstData?.mountPoint || '/srv/data';
-    let target = firstData?.deviceNodeSuffix || `${config.devicePath || '/dev/nvme0n1'}p2`;
+    const safeName = sanitizeSafeIdentifier(firstData?.name || 'data', 20, 'data');
+    const mountPoint = sanitizeMountPoint(firstData?.mountPoint || '/srv/data', '/srv/data');
+    let target = firstData?.deviceNodeSuffix || getPartitionNode(config.devicePath, 2);
     if (config.stack.raidMdadm) target = `/dev/md/${safeName}`;
     if (tuning.stackOrder === 'raid-lvm-luks-fs') {
       if (config.stack.lvm) target = `/dev/vg_${safeName}/lv_${safeName}`;
@@ -280,36 +298,27 @@ export function FilesystemTuningStudio({
         calc.layers,
         previewTarget.safeName,
         previewTarget.mountPoint,
-        previewTarget.target
+        previewTarget.target,
+        { tuning, paramMap: fsParamMap }
       ),
-    [config, profile, calc.layers, previewTarget]
+    [config, profile, calc.layers, previewTarget, tuning, fsParamMap]
   );
 
   const copyText = async (id: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
+    const ok = await copyToClipboard(text);
+    if (ok) {
+      setCopiedId(id);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(
+        () => setCopiedId((curr) => (curr === id ? null : curr)),
+        1800
+      );
     }
-    setCopiedId(id);
-    setTimeout(() => setCopiedId((curr) => (curr === id ? null : curr)), 1800);
   };
 
   const downloadTextFile = (filename: string, content: string) => {
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    downloadBlob(blob, filename);
   };
 
   const renderParamRow = (param: TuningParameterDef) => {

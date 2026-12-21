@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import type {
   GeometryCalculationResult,
@@ -56,6 +56,13 @@ export function useArchitectChat(
   const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [justReset, setJustReset] = useState(false);
+  const resetTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (resetTimerRef.current !== null) window.clearTimeout(resetTimerRef.current);
+    };
+  }, []);
 
   // Sync persisted conversation from Firestore on sign-in
   useEffect(() => {
@@ -155,7 +162,8 @@ export function useArchitectChat(
     setMessages([buildWelcomeTurn(profile, calc, config, true)]);
     setError(null);
     setJustReset(true);
-    setTimeout(() => setJustReset(false), 1600);
+    if (resetTimerRef.current !== null) window.clearTimeout(resetTimerRef.current);
+    resetTimerRef.current = window.setTimeout(() => setJustReset(false), 1600);
     if (authUser) {
       void clearCloudChatMessages(authUser.uid).catch((err) => {
         console.error('Error limpiando historial de chat en Firestore:', err);

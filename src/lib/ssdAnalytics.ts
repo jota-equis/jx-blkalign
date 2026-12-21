@@ -1,8 +1,12 @@
 import type { NandCellType, SsdHardwareProfile } from '../types/nvme';
 import { NVME_PRESETS } from './nvmePresets';
 import { slugifySsdId, type CloudSsdCatalogEntry } from './firebaseClient';
+import { idemaSectors512 } from './geometryEngine';
 
 const ANON_COUNTS_KEY = 'nvme_opt_anon_analysis_counts_v1';
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_ANON_ENTRIES = 200;
+const MAX_ANON_COUNT = 100_000;
 
 export interface AnalyzedSsdMetrics {
   id: string;
@@ -216,12 +220,18 @@ export function loadLocalAnonCounts(): Record<string, number> {
     const raw = localStorage.getItem(ANON_COUNTS_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return {};
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
     const clean: Record<string, number> = {};
+    let countKeys = 0;
     for (const [k, v] of Object.entries(parsed)) {
+      if (countKeys >= MAX_ANON_ENTRIES) break;
+      if (typeof k !== 'string' || FORBIDDEN_KEYS.has(k)) continue;
+      const safeKey = slugifySsdId(k);
+      if (FORBIDDEN_KEYS.has(safeKey)) continue;
       const n = Number(v);
-      if (typeof k === 'string' && Number.isFinite(n) && n > 0) {
-        clean[k] = Math.round(n);
+      if (Number.isFinite(n) && n > 0) {
+        clean[safeKey] = Math.min(MAX_ANON_COUNT, Math.round(n));
+        countKeys += 1;
       }
     }
     return clean;
@@ -233,9 +243,9 @@ export function loadLocalAnonCounts(): Record<string, number> {
 export function recordLocalAnonAnalysis(modelName: string): Record<string, number> {
   const slug = slugifySsdId(modelName);
   const current = loadLocalAnonCounts();
-  const next = {
+  const next: Record<string, number> = {
     ...current,
-    [slug]: (current[slug] ?? 0) + 1,
+    [slug]: Math.min(MAX_ANON_COUNT, (current[slug] ?? 0) + 1),
   };
   try {
     localStorage.setItem(ANON_COUNTS_KEY, JSON.stringify(next));
@@ -258,8 +268,10 @@ function shortenModelName(modelName: string): string {
   return clean.length > 24 ? `${clean.slice(0, 22).trim()}…` : clean;
 }
 
+const STATIC_REFERENCE_TIMESTAMP = '2026-01-01T00:00:00.000Z';
+
 function seedToProfile(seed: ReferenceDriveSeed): SsdHardwareProfile {
-  const totalSectors512 = Math.round((seed.nominalCapacityGB * 1_000_000_000) / 512).toString();
+  const totalSectors512 = idemaSectors512(seed.nominalCapacityGB).toString();
   return {
     modelName: seed.modelName,
     controller: { value: seed.controller, status: 'verified' },
@@ -284,9 +296,39 @@ function seedToProfile(seed: ReferenceDriveSeed): SsdHardwareProfile {
         : 'WAF controlado con alineación a Superblock y 10% OP estático.',
     warnings: [],
     sources: [],
-    lookedUpAt: new Date().toISOString(),
+    lookedUpAt: STATIC_REFERENCE_TIMESTAMP,
   };
 }
+
+const PRECOMPUTED_REFERENCE_PROFILES: Array<{
+  id: string;
+  baselineAnalyses: number;
+  profile: SsdHardwareProfile;
+}> = REFERENCE_COHORT.map((seed) => {
+  const profile = seedToProfile(seed);
+  return {
+    id: slugifySsdId(profile.modelName),
+    baselineAnalyses: seed.baselineAnalyses,
+    profile,
+  };
+});
+
+const PRESET_BASELINES: Record<string, number> = {
+  'samsung-990-pro-2tb': 24,
+  'wd-sn850x-1tb': 16,
+  'kioxia-exceria-pro-1tb': 10,
+  'solidigm-p44-pro-2tb': 12,
+};
+
+const PRECOMPUTED_PRESET_ENTRIES: Array<{
+  id: string;
+  baselineAnalyses: number;
+  profile: SsdHardwareProfile;
+}> = NVME_PRESETS.map((preset) => ({
+  id: slugifySsdId(preset.profile.modelName),
+  baselineAnalyses: PRESET_BASELINES[preset.id] ?? 8,
+  profile: preset.profile,
+}));
 
 export function scoreSsdProfile(
   profile: SsdHardwareProfile,
@@ -384,36 +426,29 @@ export function buildAnonymousSsdStats(
   localCounts: Record<string, number>
 ): AnonymousSsdStats {
   const byId = new Map<string, AnalyzedSsdMetrics>();
+  const baselineById = new Map<string, number>();
 
-  // 1. Seed anonymous reference cohort
-  for (const seed of REFERENCE_COHORT) {
-    const prof = seedToProfile(seed);
-    const id = slugifySsdId(prof.modelName);
-    const count = seed.baselineAnalyses + (localCounts[id] ?? 0);
-    byId.set(id, scoreSsdProfile(prof, count, 'reference'));
+  // 1. Seed anonymous reference cohort (precomputed once at module load)
+  for (const item of PRECOMPUTED_REFERENCE_PROFILES) {
+    baselineById.set(item.id, item.baselineAnalyses);
+    const count = item.baselineAnalyses + (localCounts[item.id] ?? 0);
+    byId.set(item.id, scoreSsdProfile(item.profile, count, 'reference'));
   }
 
   // 2. Merge built-in NVME_PRESETS (with realistic baseline counts + local counts)
-  const presetBaselines: Record<string, number> = {
-    'samsung-990-pro-2tb': 24,
-    'wd-sn850x-1tb': 16,
-    'kioxia-exceria-pro-1tb': 10,
-    'solidigm-p44-pro-2tb': 12,
-  };
-  for (const preset of NVME_PRESETS) {
-    const id = slugifySsdId(preset.profile.modelName);
-    const base = presetBaselines[preset.id] ?? 8;
-    const count = base + (localCounts[id] ?? 0);
-    byId.set(id, scoreSsdProfile(preset.profile, count, 'reference'));
+  for (const item of PRECOMPUTED_PRESET_ENTRIES) {
+    baselineById.set(item.id, item.baselineAnalyses);
+    const count = item.baselineAnalyses + (localCounts[item.id] ?? 0);
+    byId.set(item.id, scoreSsdProfile(item.profile, count, 'reference'));
   }
 
-  // 3. Overlay live anonymous Firestore /ssdCatalog entries (highest priority)
+  // 3. Overlay live anonymous Firestore /ssdCatalog entries (highest priority, no double-counting of localCounts)
   for (const entry of sharedCatalog) {
-    const existing = byId.get(entry.id);
+    const baseRef = baselineById.get(entry.id) ?? 0;
     const mergedCount =
       Math.max(entry.analysisCount, 1) +
       (localCounts[entry.id] ?? 0) +
-      (existing && existing.source === 'reference' ? existing.analysisCount : 0);
+      baseRef;
     byId.set(entry.id, scoreSsdProfile(entry.profile, mergedCount, 'catalog'));
   }
 

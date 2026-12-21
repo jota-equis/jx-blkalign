@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -28,6 +28,8 @@ import {
   uploadPdfToGoogleDrive,
   type DriveUploadResult,
 } from '../lib/googleDriveAuth';
+import { copyToClipboard } from '../lib/browserUtils';
+import { sanitizeHttpUrl } from '../lib/sanitize';
 
 interface ScriptAndExportCardProps {
   config: OptimizerConfig;
@@ -59,22 +61,30 @@ export function ScriptAndExportCard({
   const [driveResult, setDriveResult] = useState<DriveUploadResult | null>(null);
   const [driveError, setDriveError] = useState<string | null>(null);
 
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!confirmTarget) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isUploading) setConfirmTarget(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [confirmTarget, isUploading]);
+
   const handleCopy = async () => {
     const text = activeTab === 'bash' ? calc.bashScript : calc.fstabLines.join('\n');
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyToClipboard(text);
+    if (ok) {
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      // Fallback textarea copy
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 2000);
     }
   };
 
@@ -268,15 +278,17 @@ export function ScriptAndExportCard({
             <span>
               Guardado correctamente en Google Drive: <strong className="font-mono">{driveResult.name}</strong>
             </span>
-            <a
-              href={driveResult.webViewLink}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 font-semibold underline hover:no-underline whitespace-nowrap"
-            >
-              <span>Abrir en Google Drive</span>
-              <ExternalLink className="w-3.5 h-3.5" />
-            </a>
+            {sanitizeHttpUrl(driveResult.webViewLink) && (
+              <a
+                href={sanitizeHttpUrl(driveResult.webViewLink) ?? '#'}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 font-semibold underline hover:no-underline whitespace-nowrap"
+              >
+                <span>Abrir en Google Drive</span>
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            )}
           </div>
         )}
 
@@ -344,8 +356,12 @@ export function ScriptAndExportCard({
           role="dialog"
           aria-modal="true"
           aria-labelledby="drive-confirm-title"
+          onClick={() => !isUploading && setConfirmTarget(null)}
         >
-          <div className="w-full max-w-md rounded-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 shadow-xl overflow-hidden">
+          <div
+            className="w-full max-w-md rounded-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 shadow-xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
               <h3 id="drive-confirm-title" className="text-base font-semibold text-slate-900 dark:text-slate-100">
                 {confirmTarget === 'drive-pdf'

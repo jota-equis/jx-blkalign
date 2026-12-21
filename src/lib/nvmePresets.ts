@@ -51,8 +51,8 @@ export const DEFAULT_CONFIG: OptimizerConfig = {
   devicePath: '/dev/nvme0n1',
   nominalCapacityGB: '2000',
   exactTotalSectors: '',
-  exactSectorsLbaUnit: 4096,
-  lbaSize: 4096,
+  exactSectorsLbaUnit: 512,
+  lbaSize: 512,
   optimalIoSizeBytes: '',
   npwgSectors: '',
   npwaSectors: '',
@@ -67,7 +67,11 @@ export const DEFAULT_CONFIG: OptimizerConfig = {
   filesystem: 'xfs',
   opPercent: 10,
   partitions: DEFAULT_PARTITIONS,
-  tuning: { ...DEFAULT_TUNING_CONFIG },
+  tuning: {
+    ...DEFAULT_TUNING_CONFIG,
+    enabledParams: {},
+    paramValues: {},
+  },
 };
 
 export const NVME_PRESETS: NvmePreset[] = [

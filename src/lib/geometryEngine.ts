@@ -18,19 +18,29 @@ import {
   isParamEnabled,
   resolveTuningConfig,
 } from './filesystemTuning';
+import {
+  getPartitionNode,
+  sanitizeLinuxDevicePath,
+  sanitizeMountPoint,
+  sanitizeSafeIdentifier,
+  sanitizeShellComment,
+} from './sanitize';
 
 const MIB = 1024 * 1024;
 const GIB = 1024 * 1024 * 1024;
 const MIB_BIG = 1048576n;
+const MAX_POW2 = 0x40000000; // 1 GiB safe cap against unbounded loops
 
 function nextPowerOfTwo(n: number): number {
-  if (n <= 1) return 1;
+  if (!Number.isFinite(n) || n <= 1) return 1;
+  if (n >= MAX_POW2) return MAX_POW2;
   let p = 1;
-  while (p < n) p *= 2;
+  while (p < n && p < MAX_POW2) p *= 2;
   return p;
 }
 
 function parsePositiveInt(raw: string): number | null {
+  if (typeof raw !== 'string') return null;
   const cleaned = raw.replace(/[^\d]/g, '');
   if (!cleaned) return null;
   const n = Number(cleaned);
@@ -38,8 +48,9 @@ function parsePositiveInt(raw: string): number | null {
 }
 
 function parsePositiveBigInt(raw: string): bigint | null {
+  if (typeof raw !== 'string') return null;
   const cleaned = raw.replace(/[^\d]/g, '');
-  if (!cleaned) return null;
+  if (!cleaned || cleaned.length > 24) return null;
   try {
     const b = BigInt(cleaned);
     return b > 0n ? b : null;
@@ -51,22 +62,13 @@ function parsePositiveBigInt(raw: string): bigint | null {
 /**
  * IDEMA LBA1-03 standard formula for 512-byte sectors from decimal GB.
  */
-function idemaSectors512(gb: number): bigint {
-  const safeGb = Math.max(64, Math.round(gb));
+export function idemaSectors512(gb: number): bigint {
+  const safeGb = Number.isFinite(gb) ? Math.max(64, Math.min(100000, Math.round(gb))) : 1000;
   return 97696368n + 1953504n * BigInt(safeGb - 50);
 }
 
-/**
- * Determines the partition device path suffix for Linux NVMe devices vs standard sdX.
- * e.g. /dev/nvme0n1 -> /dev/nvme0n1p1
- */
-function getPartitionNode(devicePath: string, index: number): string {
-  const clean = devicePath.trim() || '/dev/nvme0n1';
-  const endsWithDigit = /\d$/.test(clean);
-  return `${clean}${endsWithDigit ? 'p' : ''}${index}`;
-}
-
 function gcd(a: number, b: number): number {
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 1;
   let x = Math.abs(Math.round(a));
   let y = Math.abs(Math.round(b));
   while (y !== 0) {
@@ -78,7 +80,9 @@ function gcd(a: number, b: number): number {
 }
 
 function lcm(a: number, b: number): number {
-  if (a <= 0 || b <= 0) return Math.max(a, b, 1);
+  if (!Number.isFinite(a) || !Number.isFinite(b) || a <= 0 || b <= 0) {
+    return Math.max(Number.isFinite(a) ? a : 1, Number.isFinite(b) ? b : 1, 1);
+  }
   return Math.round((a / gcd(a, b)) * b);
 }
 
@@ -189,15 +193,17 @@ export function calculateNvmeGeometry(
 
   // Ensure backup GPT header (33 sectors @ 512B or 6 sectors @ 4Kn) is never overwritten even at 0% OP
   const gptBackupReserve = lbaSize === 4096 ? 6n : 33n;
-  const maxSafeUsable = ((totalSectors - gptBackupReserve) / masterAlignmentSectors) * masterAlignmentSectors;
+  const sectorsBeforeBackup = totalSectors > gptBackupReserve ? totalSectors - gptBackupReserve : 0n;
+  const maxSafeUsable = (sectorsBeforeBackup / masterAlignmentSectors) * masterAlignmentSectors;
   if (usableSectors > maxSafeUsable) {
     usableSectors = maxSafeUsable;
   }
-  if (usableSectors < masterAlignmentSectors * 2n) {
-    usableSectors = masterAlignmentSectors * 2n;
+  const minDesiredUsable = masterAlignmentSectors * 2n;
+  if (usableSectors < minDesiredUsable) {
+    usableSectors = maxSafeUsable >= minDesiredUsable ? minDesiredUsable : maxSafeUsable;
   }
 
-  const opReservedSectors = totalSectors - usableSectors;
+  const opReservedSectors = totalSectors > usableSectors ? totalSectors - usableSectors : 0n;
   const totalCapacityBytes = totalSectors * lbaBig;
   const totalCapacityGiB = Number(totalCapacityBytes) / GIB;
   const usableCapacityGiB = Number(usableSectors * lbaBig) / GIB;
@@ -272,7 +278,10 @@ export function calculateNvmeGeometry(
   let prevEndSector: bigint | null = null;
   const calculatedPartitions: CalculatedPartition[] = [];
   const allViolations: NandBoundaryViolation[] = [];
-  let overflowError: string | null = null;
+  let overflowError: string | null =
+    usableSectors < masterAlignmentSectors * 2n
+      ? `El tamaño total indicado (${totalSectors.toString()} sectores) es demasiado pequeño para crear particiones alineadas a A = ${masterAlignmentMiB} MiB.`
+      : null;
   let hasCustomOffsets = false;
 
   const partitions = config.partitions;
@@ -685,10 +694,16 @@ export function calculateNvmeGeometry(
     hasCustomOffsets,
   };
 
-  const lastEndExclusive =
-    calculatedPartitions.length > 0
-      ? BigInt(calculatedPartitions[calculatedPartitions.length - 1].endSector) + 1n
-      : gptHeaderReservedSectors;
+  let lastEndExclusive = gptHeaderReservedSectors;
+  for (const cp of calculatedPartitions) {
+    const countBig = BigInt(cp.sectorCount);
+    if (countBig > 0n) {
+      const endExcl = BigInt(cp.startSector) + countBig;
+      if (endExcl > lastEndExclusive) {
+        lastEndExclusive = endExcl;
+      }
+    }
+  }
   const unallocatedUsableSectors =
     usableSectors > lastEndExclusive ? usableSectors - lastEndExclusive : 0n;
   const unallocatedUsableGiB = Number(unallocatedUsableSectors * lbaBig) / GIB;
@@ -801,15 +816,17 @@ function buildBashScript(
     opActualPercent: number;
   }
 ): { bashScript: string; fstabLines: string[] } {
-  const dev = config.devicePath.trim() || '/dev/nvme0n1';
+  const dev = sanitizeLinuxDevicePath(config.devicePath);
   const lines: string[] = [];
   const fstabLines: string[] = [];
 
   lines.push('#!/usr/bin/env bash');
   lines.push('# ==============================================================================');
   lines.push(`# NVMe Alignment & Geometry Optimizer — Script de aprovisionamiento Linux`);
-  lines.push(`# Modelo SSD       : ${profile.modelName}`);
-  lines.push(`# Controladora/NAND: ${profile.controller.value} · ${profile.nandVendor.value} ${profile.nandType.value} (${profile.nandLayers.value})`);
+  lines.push(`# Modelo SSD       : ${sanitizeShellComment(profile.modelName, 120)}`);
+  lines.push(
+    `# Controladora/NAND: ${sanitizeShellComment(profile.controller.value, 80)} · ${sanitizeShellComment(profile.nandVendor.value, 40)} ${profile.nandType.value} (${sanitizeShellComment(profile.nandLayers.value, 60)})`
+  );
   lines.push(`# Formato LBA      : ${config.lbaSize} B (${config.lbaSize === 4096 ? '4Kn' : '512e'})`);
   lines.push(`# Alineación A     : ${layers.masterAlignmentMiB} MiB (${layers.masterAlignmentSectors} sectores)`);
   lines.push(`# Over-Provisioning: ${totals.opActualPercent.toFixed(2)}% sin particionar al final del disco (${totals.opReservedSectors.toString()} sectores)`);
@@ -904,7 +921,7 @@ function buildBashScript(
 
   for (const p of partitions) {
     if (BigInt(p.sectorCount) <= 0n) continue;
-    const safeLabel = p.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const safeLabel = sanitizeSafeIdentifier(p.name, 24, `part${p.index}`);
     lines.push(
       `run sgdisk -n "${p.index}:${p.startSector}:${p.endSector}" -t "${p.index}:${p.typeCode}" -c "${p.index}:${safeLabel}" "$DEV"`
     );
@@ -922,10 +939,12 @@ function buildBashScript(
   const dataParts = partitions.filter((p) => !p.isEfi && BigInt(p.sectorCount) > 0n);
 
   for (const efi of efiParts) {
-    lines.push(`# Partición EFI/ESP (${efi.name})`);
+    const safeEfiName = sanitizeSafeIdentifier(efi.name, 16, `EFI${efi.index}`);
+    const safeEfiMount = sanitizeMountPoint(efi.mountPoint, '/boot/efi');
+    lines.push(`# Partición EFI/ESP (${sanitizeShellComment(efi.name, 40)})`);
     lines.push(`run mkfs.fat -F 32 -n "EFI" "${efi.deviceNodeSuffix}"`);
     fstabLines.push(
-      `# ${efi.name} (${efi.deviceNodeSuffix}) — EFI System Partition\nUUID=<UUID_${efi.name.toUpperCase()}>  ${efi.mountPoint}  vfat  umask=0077,noatime  0  2`
+      `# ${safeEfiName} (${efi.deviceNodeSuffix}) — EFI System Partition\nUUID=<UUID_${safeEfiName.toUpperCase()}>  ${safeEfiMount}  vfat  umask=0077,noatime  0  2`
     );
   }
   if (efiParts.length > 0) lines.push('');
@@ -934,6 +953,7 @@ function buildBashScript(
   const fsMountOpts = getMountOptions(config.filesystem, layers);
   const allParams = getFilesystemParameterCatalog(config.filesystem, config, profile, layers);
   const paramMap = new Map(allParams.map((p) => [p.id, p]));
+  const fsParamMap = new Map(allParams.filter((p) => p.scope === 'fs').map((p) => [p.id, p]));
   const isLayerParamOn = (id: string) => {
     const p = paramMap.get(id);
     return p ? isParamEnabled(p, tuning) : false;
@@ -943,13 +963,23 @@ function buildBashScript(
     return p ? getParamValue(p, tuning) : fallback;
   };
 
+  const usedSafeNames = new Set<string>();
   const formattedBlockTargets: Array<{ safeName: string; mountPoint: string; blockTarget: string }> = [];
 
   for (const part of dataParts) {
-    const safeName = part.name.replace(/[^a-zA-Z0-9_]/g, '_');
+    const baseSafe = sanitizeSafeIdentifier(part.name, 20, `part${part.index}`);
+    let safeName = baseSafe;
+    if (usedSafeNames.has(safeName)) {
+      safeName = `${baseSafe.slice(0, 16)}_${part.index}`;
+    }
+    usedSafeNames.add(safeName);
+
+    const safeMount = sanitizeMountPoint(part.mountPoint, `/mnt/part${part.index}`);
     let blockTarget = part.deviceNodeSuffix;
 
-    lines.push(`# --- Partición #${part.index}: ${part.name} (${part.mountPoint}, ${part.sizeGiB.toFixed(2)} GiB) ---`);
+    lines.push(
+      `# --- Partición #${part.index}: ${sanitizeShellComment(part.name, 40)} (${safeMount}, ${part.sizeGiB.toFixed(2)} GiB) ---`
+    );
 
     if (config.stack.raidMdadm) {
       const mdDev = `/dev/md/${safeName}`;
@@ -1007,30 +1037,31 @@ function buildBashScript(
       if (config.stack.lvm) emitLvm();
     }
 
-    // Filesystem creation honoring all recommended + selected optional mkfs flags
+    // Filesystem creation honoring all recommended + selected optional mkfs flags (reusing precomputed catalog)
     const mkfsCmd = buildMkfsCommandForPartition(
       config,
       profile,
       layers,
       safeName,
-      part.mountPoint,
-      blockTarget
+      safeMount,
+      blockTarget,
+      { tuning, paramMap: fsParamMap }
     );
     lines.push(`run ${mkfsCmd}`);
 
-    formattedBlockTargets.push({ safeName, mountPoint: part.mountPoint, blockTarget });
+    formattedBlockTargets.push({ safeName, mountPoint: safeMount, blockTarget });
 
     if (config.filesystem === 'xfs') {
-      fstabLines.push(`UUID=<UUID_${safeName.toUpperCase()}>  ${part.mountPoint}  xfs  ${fsMountOpts}  0  0`);
+      fstabLines.push(`UUID=<UUID_${safeName.toUpperCase()}>  ${safeMount}  xfs  ${fsMountOpts}  0  0`);
     } else if (config.filesystem === 'ext4') {
-      fstabLines.push(`UUID=<UUID_${safeName.toUpperCase()}>  ${part.mountPoint}  ext4  ${fsMountOpts}  0  1`);
+      fstabLines.push(`UUID=<UUID_${safeName.toUpperCase()}>  ${safeMount}  ext4  ${fsMountOpts}  0  1`);
     } else if (config.filesystem === 'btrfs') {
-      fstabLines.push(`UUID=<UUID_${safeName.toUpperCase()}>  ${part.mountPoint}  btrfs  ${fsMountOpts}  0  0`);
+      fstabLines.push(`UUID=<UUID_${safeName.toUpperCase()}>  ${safeMount}  btrfs  ${fsMountOpts}  0  0`);
     } else if (config.filesystem === 'f2fs') {
-      fstabLines.push(`UUID=<UUID_${safeName.toUpperCase()}>  ${part.mountPoint}  f2fs  ${fsMountOpts}  0  0`);
+      fstabLines.push(`UUID=<UUID_${safeName.toUpperCase()}>  ${safeMount}  f2fs  ${fsMountOpts}  0  0`);
     } else if (config.filesystem === 'zfs') {
       fstabLines.push(
-        `# ZFS gestiona el montaje automáticamente (zpool_${safeName} -> ${part.mountPoint}); programa zpool trim periódico`
+        `# ZFS gestiona el montaje automáticamente (zpool_${safeName} -> ${safeMount}); programa zpool trim periódico`
       );
     }
     lines.push('');

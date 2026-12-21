@@ -16,6 +16,7 @@ import {
 import type { FilesystemType, OptimizerConfig, PartitionSpec } from '../types/nvme';
 import { NVME_PRESETS, parseNvmeIdNsOutput, type NvmePreset } from '../lib/nvmePresets';
 import { slugifySsdId, type CloudSsdCatalogEntry } from '../lib/firebaseClient';
+import { resolveTuningConfig } from '../lib/filesystemTuning';
 
 interface ConfigFormProps {
   config: OptimizerConfig;
@@ -184,7 +185,7 @@ export function ConfigForm({
 
   const addPartition = () => {
     const nextPart: PartitionSpec = {
-      id: `p-${Date.now()}`,
+      id: `p-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       name: `vol${config.partitions.length + 1}`,
       mountPoint: `/mnt/vol${config.partitions.length + 1}`,
       sizeValue: 64,
@@ -791,15 +792,7 @@ export function ConfigForm({
                   type="button"
                   onClick={() =>
                     update('tuning', {
-                      ...(config.tuning ?? {
-                        stackOrder: 'raid-lvm-luks-fs',
-                        cpuProfile: 'x86_modern',
-                        xtuneProfile: 'low_latency',
-                        enabledParams: {},
-                        paramValues: {},
-                        includeSibaritasInScript: false,
-                        includeXtuneInScript: false,
-                      }),
+                      ...resolveTuningConfig(config),
                       stackOrder: 'raid-lvm-luks-fs',
                     })
                   }
@@ -815,15 +808,7 @@ export function ConfigForm({
                   type="button"
                   onClick={() =>
                     update('tuning', {
-                      ...(config.tuning ?? {
-                        stackOrder: 'raid-lvm-luks-fs',
-                        cpuProfile: 'x86_modern',
-                        xtuneProfile: 'low_latency',
-                        enabledParams: {},
-                        paramValues: {},
-                        includeSibaritasInScript: false,
-                        includeXtuneInScript: false,
-                      }),
+                      ...resolveTuningConfig(config),
                       stackOrder: 'raid-luks-lvm-fs',
                     })
                   }

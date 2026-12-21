@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -27,6 +27,7 @@ import {
   saveBenchmarkToCloud,
   type CloudBenchmarkRecord,
 } from '../lib/firebaseClient';
+import { copyToClipboard } from '../lib/browserUtils';
 
 interface BenchmarkSimulatorProps {
   config: OptimizerConfig;
@@ -53,7 +54,19 @@ export function BenchmarkSimulator({
   // Firestore saved benchmarks
   const [savedRuns, setSavedRuns] = useState<CloudBenchmarkRecord[]>([]);
   const [isSavingRun, setIsSavingRun] = useState(false);
-  const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
+  const [saveFeedback, setSaveFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  const runTimerRef = useRef<number | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const feedbackTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (runTimerRef.current !== null) window.clearTimeout(runTimerRef.current);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      if (feedbackTimerRef.current !== null) window.clearTimeout(feedbackTimerRef.current);
+    };
+  }, []);
 
   const visiblePresets = useMemo(
     () =>
@@ -96,17 +109,17 @@ export function BenchmarkSimulator({
   const handleRunSimulation = () => {
     setIsRunning(true);
     setSaveFeedback(null);
-    setTimeout(() => setIsRunning(false), 320);
+    if (runTimerRef.current !== null) window.clearTimeout(runTimerRef.current);
+    runTimerRef.current = window.setTimeout(() => setIsRunning(false), 320);
   };
 
   const handleCopyCli = async () => {
     const text = `${result.cliCommand4Kn}\n\n${result.cliCommand512e}`;
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyToClipboard(text);
+    if (ok) {
       setCopiedCli(true);
-      setTimeout(() => setCopiedCli(false), 1800);
-    } catch {
-      // ignore clipboard errors
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedCli(false), 1800);
     }
   };
 
@@ -115,7 +128,7 @@ export function BenchmarkSimulator({
     setIsSavingRun(true);
     setSaveFeedback(null);
     try {
-      await saveBenchmarkToCloud(authUser, {
+      const payload = {
         modelName: profile.modelName,
         tool: activePreset.tool,
         profileId: activePreset.id,
@@ -128,13 +141,23 @@ export function BenchmarkSimulator({
         latency512eUs: result.p99Latency512eUs,
         waf4Kn: result.waf4Kn,
         waf512e: result.waf512e,
-      });
-      const updated = await loadCloudBenchmarks(authUser.uid);
-      setSavedRuns(updated);
-      setSaveFeedback('Resultado guardado en Firestore.');
-      setTimeout(() => setSaveFeedback(null), 2500);
+      };
+      const newId = await saveBenchmarkToCloud(authUser, payload);
+      const localRecord: CloudBenchmarkRecord = {
+        id: newId,
+        ownerId: authUser.uid,
+        ...payload,
+        createdAt: new Date().toISOString(),
+      };
+      setSavedRuns((prev) => [localRecord, ...prev].slice(0, 20));
+      setSaveFeedback({ type: 'success', text: 'Resultado guardado en Firestore.' });
+      if (feedbackTimerRef.current !== null) window.clearTimeout(feedbackTimerRef.current);
+      feedbackTimerRef.current = window.setTimeout(() => setSaveFeedback(null), 2500);
     } catch (err: any) {
-      setSaveFeedback(err?.message || 'Error al guardar en Firestore.');
+      setSaveFeedback({
+        type: 'error',
+        text: err?.message || 'Error al guardar en Firestore.',
+      });
     } finally {
       setIsSavingRun(false);
     }
@@ -494,8 +517,15 @@ export function BenchmarkSimulator({
         </div>
 
         {saveFeedback && (
-          <div className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
-            {saveFeedback}
+          <div
+            role={saveFeedback.type === 'error' ? 'alert' : 'status'}
+            className={`text-xs font-medium ${
+              saveFeedback.type === 'error'
+                ? 'text-rose-700 dark:text-rose-400'
+                : 'text-emerald-700 dark:text-emerald-400'
+            }`}
+          >
+            {saveFeedback.text}
           </div>
         )}
 

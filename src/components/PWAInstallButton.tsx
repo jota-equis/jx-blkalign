@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -9,6 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import { copyToClipboard } from '../lib/browserUtils';
 
 export const PWAInstallButton: React.FC = () => {
   const {
@@ -22,6 +23,13 @@ export const PWAInstallButton: React.FC = () => {
   } = usePWAInstall();
   const [showGuide, setShowGuide] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (!showGuide) return;
@@ -50,12 +58,11 @@ export const PWAInstallButton: React.FC = () => {
   };
 
   const handleCopyUrl = async () => {
-    try {
-      await navigator.clipboard.writeText(window.location.href);
-      setCopiedUrl(true);
-      window.setTimeout(() => setCopiedUrl(false), 2000);
-    } catch {
-      setCopiedUrl(false);
+    const ok = await copyToClipboard(window.location.href);
+    setCopiedUrl(ok);
+    if (ok) {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedUrl(false), 2000);
     }
   };
 

@@ -199,7 +199,7 @@ service cloud.firestore {
 
     // --- Collection: /ssdCatalog/{ssdId} (Shared non-PII SSD specs & anonymous analysis counter) ---
     match /ssdCatalog/{ssdId} {
-      allow get: if isValidId(ssdId) && resource.data.visibility == 'public';
+      allow get: if isValidId(ssdId) && (resource == null || resource.data.visibility == 'public');
       allow list: if resource.data.visibility == 'public';
       allow create: if isVerified()
         && isValidId(ssdId)

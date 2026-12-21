@@ -11,6 +11,7 @@ import {
   limit,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -19,6 +20,7 @@ import {
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import type { GeometryCalculationResult, OptimizerConfig, SsdHardwareProfile } from '../types/nvme';
+import { formatStackSummary, sanitizeHttpUrl, slugifyModel } from './sanitize';
 
 export const firebaseApp =
   getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
@@ -165,38 +167,78 @@ export interface CloudChatMessageRecord {
   createdAt: string;
 }
 
+const inFlightProfileEnsures = new Map<string, Promise<void>>();
+const syncedProfileSignatures = new Map<string, string>();
+
+export function clearUserProfileSyncCache(uid?: string): void {
+  if (uid) {
+    syncedProfileSignatures.delete(uid);
+    inFlightProfileEnsures.delete(uid);
+  } else {
+    syncedProfileSignatures.clear();
+    inFlightProfileEnsures.clear();
+  }
+}
+
 /**
  * Ensures the parent /users/{uid} profile document exists (Master Gate prerequisite).
+ * Deduplicates concurrent calls and uses a transaction so parallel sign-in hooks never
+ * race into a second setDoc() that would violate immutable createdAt on update.
  */
 export async function ensureUserProfile(user: User): Promise<void> {
   const path = `users/${user.uid}`;
-  const ref = doc(db, 'users', user.uid);
   const displayName = clampStr(user.displayName, 120, user.email?.split('@')[0] || 'Usuario Linux');
   const email = clampStr(user.email, 160, 'usuario@example.com');
+  const signature = `${user.uid}|${displayName}|${email}`;
 
-  try {
-    const snap = await getDoc(ref);
-    if (!snap.exists()) {
-      await setDoc(ref, {
-        uid: user.uid,
-        displayName,
-        email,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      const data = snap.data();
-      if (data.displayName !== displayName || data.email !== email) {
-        await updateDoc(ref, {
-          displayName,
-          email,
-          updatedAt: serverTimestamp(),
-        });
-      }
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+  if (syncedProfileSignatures.get(user.uid) === signature) {
+    return;
   }
+
+  const existingPromise = inFlightProfileEnsures.get(user.uid);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const ref = doc(db, 'users', user.uid);
+  const promise = (async () => {
+    let currentOp: OperationType = OperationType.GET;
+    try {
+      await runTransaction(db, async (tx) => {
+        currentOp = OperationType.GET;
+        const snap = await tx.get(ref);
+        if (!snap.exists()) {
+          currentOp = OperationType.CREATE;
+          tx.set(ref, {
+            uid: user.uid,
+            displayName,
+            email,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          const data = snap.data();
+          if (data.displayName !== displayName || data.email !== email) {
+            currentOp = OperationType.UPDATE;
+            tx.update(ref, {
+              displayName,
+              email,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+      });
+      syncedProfileSignatures.set(user.uid, signature);
+    } catch (error) {
+      syncedProfileSignatures.delete(user.uid);
+      handleFirestoreError(error, currentOp, path);
+    } finally {
+      inFlightProfileEnsures.delete(user.uid);
+    }
+  })();
+
+  inFlightProfileEnsures.set(user.uid, promise);
+  return promise;
 }
 
 export async function saveOptimizationToCloud(
@@ -208,14 +250,12 @@ export async function saveOptimizationToCloud(
   await ensureUserProfile(user);
   const optId = safeDocId('opt');
   const path = `users/${user.uid}/optimizations/${optId}`;
-  const stackSummary =
-    [
-      config.stack.raidMdadm ? `RAID${config.raidLevel}` : null,
-      config.stack.luks2 ? 'LUKS2' : null,
-      config.stack.lvm ? 'LVM' : null,
-    ]
-      .filter(Boolean)
-      .join('+') || 'GPT';
+  const stackSummary = formatStackSummary({
+    raid: config.stack.raidMdadm,
+    raidLevel: config.raidLevel,
+    luks2: config.stack.luks2,
+    lvm: config.stack.lvm,
+  });
 
   try {
     await setDoc(doc(db, 'users', user.uid, 'optimizations', optId), {
@@ -472,13 +512,7 @@ export interface CloudSsdCatalogEntry {
 }
 
 export function slugifySsdId(raw: string): string {
-  const slug = raw
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 120);
+  const slug = slugifyModel(raw, 120);
   return slug.length >= 2 ? slug : 'nvme-ssd';
 }
 
@@ -533,9 +567,9 @@ function docDataToCatalogEntry(id: string, data: Record<string, any>): CloudSsdC
   const supports4Kn = Boolean(data.supports4Kn);
   const updatedAt = toIsoDate(data.updatedAt);
   const sourceTitle = String(data.sourceTitle ?? '').trim();
-  const sourceUri = String(data.sourceUri ?? '').trim();
-  const sources = sourceUri
-    ? [{ title: sourceTitle || sourceUri, uri: sourceUri }]
+  const safeSourceUri = sanitizeHttpUrl(data.sourceUri, 300);
+  const sources = safeSourceUri
+    ? [{ title: sourceTitle || safeSourceUri, uri: safeSourceUri }]
     : [];
 
   const profile: SsdHardwareProfile = {
@@ -697,40 +731,48 @@ export async function saveSsdToSharedCatalog(
       'WAF esperado ~1.1x–1.4x con alineación a Superblock y 10% OP estático.'
     ),
     sourceTitle: clampStr(firstSource?.title, 160, ''),
-    sourceUri: clampStr(firstSource?.uri, 300, ''),
+    sourceUri: clampStr(sanitizeHttpUrl(firstSource?.uri, 300), 300, ''),
   };
 
+  let currentOp: OperationType = OperationType.GET;
   try {
-    const existingSnap = await getDoc(ref);
     let nextCount = 1;
-    if (!existingSnap.exists()) {
-      await setDoc(ref, {
-        visibility: 'public',
-        contributedByUid: user.uid,
-        ...basePayload,
-        analysisCount: 1,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      const existingData = existingSnap.data();
-      const prevCount = typeof existingData?.analysisCount === 'number' ? existingData.analysisCount : null;
-      if (existingData?.contributedByUid === user.uid) {
-        nextCount = prevCount !== null ? prevCount + 1 : 1;
-        await updateDoc(ref, {
+    await runTransaction(db, async (tx) => {
+      currentOp = OperationType.GET;
+      const existingSnap = await tx.get(ref);
+      if (!existingSnap.exists()) {
+        currentOp = OperationType.CREATE;
+        nextCount = 1;
+        tx.set(ref, {
+          visibility: 'public',
+          contributedByUid: user.uid,
           ...basePayload,
-          analysisCount: nextCount,
+          analysisCount: 1,
+          createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
       } else {
-        // Action 2: Increment only the anonymous analysis counter by +1
-        nextCount = prevCount !== null ? prevCount + 1 : 2;
-        await updateDoc(ref, {
-          analysisCount: nextCount,
-          updatedAt: serverTimestamp(),
-        });
+        const existingData = existingSnap.data();
+        const prevCount =
+          typeof existingData?.analysisCount === 'number' ? existingData.analysisCount : null;
+        currentOp = OperationType.UPDATE;
+        if (existingData?.contributedByUid === user.uid) {
+          nextCount = prevCount !== null ? prevCount + 1 : 1;
+          tx.update(ref, {
+            ...basePayload,
+            analysisCount: nextCount,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          // Action 2: Increment only the anonymous analysis counter by +1
+          nextCount = prevCount !== null ? prevCount + 1 : 2;
+          tx.update(ref, {
+            analysisCount: nextCount,
+            updatedAt: serverTimestamp(),
+          });
+        }
       }
-    }
+    });
     return {
       id: ssdId,
       modelName,
@@ -740,7 +782,7 @@ export async function saveSsdToSharedCatalog(
       profile,
     };
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    handleFirestoreError(error, currentOp, path);
   }
 }
 
@@ -752,14 +794,20 @@ export async function incrementCatalogAnalysisCount(
   const safeId = slugifySsdId(ssdId);
   const ref = doc(db, 'ssdCatalog', safeId);
   try {
-    const snap = await getDoc(ref);
-    if (!snap.exists()) return null;
-    const data = snap.data();
-    const prevCount = typeof data?.analysisCount === 'number' ? data.analysisCount : null;
-    const nextCount = prevCount !== null ? prevCount + 1 : 2;
-    await updateDoc(ref, {
-      analysisCount: nextCount,
-      updatedAt: serverTimestamp(),
+    let nextCount: number | null = null;
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) {
+        nextCount = null;
+        return;
+      }
+      const data = snap.data();
+      const prevCount = typeof data?.analysisCount === 'number' ? data.analysisCount : null;
+      nextCount = prevCount !== null ? prevCount + 1 : 2;
+      tx.update(ref, {
+        analysisCount: nextCount,
+        updatedAt: serverTimestamp(),
+      });
     });
     return nextCount;
   } catch {

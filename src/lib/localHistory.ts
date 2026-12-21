@@ -3,12 +3,49 @@ import type { OptimizerConfig, SavedOptimization, SsdHardwareProfile } from '../
 const STORAGE_KEY = 'nvme_align_optimizer_history_v1';
 const MAX_ITEMS = 25;
 
+const VALID_FS = new Set(['xfs', 'ext4', 'btrfs', 'f2fs', 'zfs']);
+
+function isValidHistoryEntry(item: unknown): item is SavedOptimization {
+  if (!item || typeof item !== 'object') return false;
+  const e = item as Record<string, unknown>;
+  if (typeof e.id !== 'string' || !e.id.trim() || typeof e.timestamp !== 'string') return false;
+
+  const cfg = e.config as Record<string, unknown> | undefined;
+  const prof = e.profile as Record<string, unknown> | undefined;
+  if (!cfg || typeof cfg !== 'object' || !prof || typeof prof !== 'object') return false;
+
+  if (
+    typeof prof.modelName !== 'string' ||
+    !prof.modelName.trim() ||
+    !prof.controller ||
+    typeof prof.controller !== 'object' ||
+    !prof.nandType ||
+    typeof prof.nandType !== 'object'
+  ) {
+    return false;
+  }
+
+  if (
+    (cfg.lbaSize !== 4096 && cfg.lbaSize !== 512) ||
+    typeof cfg.filesystem !== 'string' ||
+    !VALID_FS.has(cfg.filesystem) ||
+    !Array.isArray(cfg.partitions) ||
+    !cfg.stack ||
+    typeof cfg.stack !== 'object'
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
 export function loadHistory(): SavedOptimization[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(isValidHistoryEntry).slice(0, MAX_ITEMS);
   } catch {
     return [];
   }

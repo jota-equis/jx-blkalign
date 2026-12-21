@@ -8,6 +8,14 @@ import type {
   StackOrder,
   XtuneProfile,
 } from '../types/nvme';
+import {
+  clampFiniteInt,
+  getPartitionNode,
+  sanitizeLinuxDevicePath,
+  sanitizeMountPoint,
+  sanitizeSafeIdentifier,
+  sanitizeShellComment,
+} from './sanitize';
 
 export interface ParameterLegend {
   functionality: string;
@@ -1210,11 +1218,42 @@ export function isParamEnabled(param: TuningParameterDef, tuning: FilesystemTuni
   return param.recommended;
 }
 
+/**
+ * Valida estrictamente el valor de un parámetro del catálogo antes de interpolarlo
+ * en comandos mkfs / mdadm / pvcreate / vgcreate / cryptsetup / zpool.
+ */
+export function sanitizeCatalogParamValue(param: TuningParameterDef, rawValue: unknown): string {
+  const str = typeof rawValue === 'string' ? rawValue.trim() : String(rawValue ?? '').trim();
+  if (!str) return param.defaultValue;
+
+  if (param.inputType === 'boolean') {
+    return str === 'false' ? 'false' : 'true';
+  }
+
+  if (param.inputType === 'select') {
+    const allowed = param.options?.map((o) => o.value) ?? [];
+    if (allowed.length > 0) {
+      return allowed.includes(str) ? str : param.defaultValue;
+    }
+    return /^[a-zA-Z0-9._:-]+$/.test(str) ? str : param.defaultValue;
+  }
+
+  if (param.inputType === 'number') {
+    const parsed = Number(str);
+    if (!Number.isFinite(parsed)) return param.defaultValue;
+    const min = typeof param.min === 'number' ? param.min : 0;
+    const max = typeof param.max === 'number' ? param.max : 1_000_000_000;
+    return String(clampFiniteInt(parsed, min, max, Number(param.defaultValue) || min));
+  }
+
+  return /^[a-zA-Z0-9._:/-]+$/.test(str) ? str.slice(0, 64) : param.defaultValue;
+}
+
 export function getParamValue(param: TuningParameterDef, tuning: FilesystemTuningConfig): string {
   if (param.id in tuning.paramValues && tuning.paramValues[param.id] !== '') {
-    return tuning.paramValues[param.id];
+    return sanitizeCatalogParamValue(param, tuning.paramValues[param.id]);
   }
-  return param.defaultValue;
+  return sanitizeCatalogParamValue(param, param.defaultValue);
 }
 
 /**
@@ -1227,13 +1266,20 @@ export function buildMkfsCommandForPartition(
   layers: LayerParameters,
   safeName: string,
   mountPoint: string,
-  blockTarget: string
+  blockTarget: string,
+  precomputed?: {
+    tuning?: FilesystemTuningConfig;
+    paramMap?: Map<string, TuningParameterDef>;
+  }
 ): string {
-  const tuning = resolveTuningConfig(config);
-  const catalog = getFilesystemParameterCatalog(config.filesystem, config, profile, layers).filter(
-    (p) => p.scope === 'fs'
-  );
-  const byId = new Map(catalog.map((p) => [p.id, p]));
+  const tuning = precomputed?.tuning ?? resolveTuningConfig(config);
+  const byId =
+    precomputed?.paramMap ??
+    new Map(
+      getFilesystemParameterCatalog(config.filesystem, config, profile, layers)
+        .filter((p) => p.scope === 'fs')
+        .map((p) => [p.id, p])
+    );
   const on = (id: string) => {
     const p = byId.get(id);
     return p ? isParamEnabled(p, tuning) : false;
@@ -1242,6 +1288,10 @@ export function buildMkfsCommandForPartition(
     const p = byId.get(id);
     return p ? getParamValue(p, tuning) : '';
   };
+
+  const cleanLabel = sanitizeSafeIdentifier(safeName, 16, 'data');
+  const cleanMount = sanitizeMountPoint(mountPoint, '/mnt/data');
+  const cleanTarget = sanitizeLinuxDevicePath(blockTarget, '/dev/nvme0n1p2');
 
   if (config.filesystem === 'xfs') {
     const parts: string[] = ['mkfs.xfs -f'];
@@ -1268,8 +1318,8 @@ export function buildMkfsCommandForPartition(
     if (on('xfs_lsize')) parts.push(`-l size=${val('xfs_lsize')}`);
     if (on('xfs_nodiscard')) parts.push('-K');
 
-    parts.push(`-L "${safeName.slice(0, 12)}"`);
-    parts.push(`"${blockTarget}"`);
+    parts.push(`-L "${cleanLabel.slice(0, 12)}"`);
+    parts.push(`"${cleanTarget}"`);
     return parts.join(' ');
   }
 
@@ -1293,8 +1343,8 @@ export function buildMkfsCommandForPartition(
     if (on('ext4_fast_commit')) oOpts.push('fast_commit,orphan_file');
     if (oOpts.length > 0) parts.push(`-O ${oOpts.join(',')}`);
 
-    parts.push(`-L "${safeName.slice(0, 16)}"`);
-    parts.push(`"${blockTarget}"`);
+    parts.push(`-L "${cleanLabel.slice(0, 16)}"`);
+    parts.push(`"${cleanTarget}"`);
     return parts.join(' ');
   }
 
@@ -1306,8 +1356,8 @@ export function buildMkfsCommandForPartition(
     if (on('btrfs_meta_dup')) parts.push('-m dup');
     if (on('btrfs_modern_features')) parts.push('-O block-group-tree,no-holes,free-space-tree');
     if (on('btrfs_nodiscard')) parts.push('-K');
-    parts.push(`-L "${safeName.slice(0, 16)}"`);
-    parts.push(`"${blockTarget}"`);
+    parts.push(`-L "${cleanLabel.slice(0, 16)}"`);
+    parts.push(`"${cleanTarget}"`);
     return parts.join(' ');
   }
 
@@ -1324,13 +1374,13 @@ export function buildMkfsCommandForPartition(
     if (oOpts.length > 0) parts.push(`-O ${oOpts.join(',')}`);
     if (on('f2fs_nodiscard')) parts.push('-t 0');
 
-    parts.push(`-l "${safeName.slice(0, 16)}"`);
-    parts.push(`"${blockTarget}"`);
+    parts.push(`-l "${cleanLabel.slice(0, 16)}"`);
+    parts.push(`"${cleanTarget}"`);
     return parts.join(' ');
   }
 
   // ZFS
-  const poolName = `zpool_${safeName}`;
+  const poolName = `zpool_${cleanLabel}`;
   const parts: string[] = ['zpool create -f'];
   if (on('zfs_ashift')) parts.push(`-o ashift=${val('zfs_ashift')}`);
   if (on('zfs_autotrim')) parts.push('-o autotrim=off');
@@ -1340,8 +1390,8 @@ export function buildMkfsCommandForPartition(
   if (on('zfs_checksum')) parts.push(`-O checksum=${val('zfs_checksum')}`);
   if (on('zfs_dnodesize')) parts.push('-O dnodesize=auto');
   if (on('zfs_logbias')) parts.push('-O logbias=throughput');
-  parts.push(`-O mountpoint="${mountPoint}"`);
-  parts.push(`"${poolName}" "${blockTarget}"`);
+  parts.push(`-O mountpoint="${cleanMount}"`);
+  parts.push(`"${poolName}" "${cleanTarget}"`);
   return parts.join(' ');
 }
 
@@ -1360,8 +1410,8 @@ export function buildStackPipeline(
   const tuning = resolveTuningConfig(config);
   const stackOrder = tuning.stackOrder;
   const steps: StackPipelineStep[] = [];
-  const dev = config.devicePath.trim() || '/dev/nvme0n1';
-  const partNode = /\d$/.test(dev) ? `${dev}p2` : `${dev}2`;
+  const dev = sanitizeLinuxDevicePath(config.devicePath);
+  const partNode = getPartitionNode(dev, 2);
 
   steps.push({
     id: 'gpt',
@@ -1476,16 +1526,14 @@ export function buildSibaritasGuide(
   layers: LayerParameters
 ): SibaritasItem[] {
   const tuning = resolveTuningConfig(config);
-  const dev = config.devicePath.trim() || '/dev/nvme0n1';
+  const dev = sanitizeLinuxDevicePath(config.devicePath);
   const targetBlock = config.stack.luks2
     ? '/dev/mapper/crypt_data'
     : config.stack.lvm
       ? '/dev/vg_data/lv_data'
       : config.stack.raidMdadm
         ? '/dev/md/data'
-        : /\d$/.test(dev)
-          ? `${dev}p2`
-          : `${dev}2`;
+        : getPartitionNode(dev, 2);
 
   const cpuCrcNote =
     tuning.cpuProfile === 'x86_modern'
@@ -1776,10 +1824,13 @@ export function buildXtuneBundle(
         ? 'Throughput Sostenido (Streaming / Backups / Ingest)'
         : 'Equilibrado Servidor Linux';
 
+  const safeDev = sanitizeLinuxDevicePath(config.devicePath);
+  const safeModelComment = sanitizeShellComment(profile.modelName, 120);
+
   const sysctlFileContent = [
     `# /etc/sysctl.d/99-nvme-xtune.conf`,
     `# Perfil xTune: ${profileTitle}`,
-    `# SSD: ${profile.modelName} (${profile.nandType.value}, ${profile.hasDram.value ? 'con DRAM' : 'DRAM-less'})`,
+    `# SSD: ${safeModelComment} (${profile.nandType.value}, ${profile.hasDram.value ? 'con DRAM' : 'DRAM-less'})`,
     `# Aplicar con: sudo sysctl --system`,
     ``,
     ...sysctlParams.map((p) => `# ${p.shortDesc} (rango: ${p.range})\n${p.key} = ${p.value}`),
@@ -1818,7 +1869,7 @@ export function buildXtuneBundle(
         'Interfaz directa con el controlador PCIe NVMe: logs SMART detallados, gestión de LBAF 4Kn, estados de energía APST y caché volátil de escritura (VWC).',
       nvmeNote:
         'Reemplaza las funciones de mantenimiento de bajo nivel que antes cumplían hdparm/sdparm en discos SATA/SAS.',
-      snippet: `sudo nvme smart-log ${config.devicePath || '/dev/nvme0n1'}\nsudo nvme error-log ${config.devicePath || '/dev/nvme0n1'} --log-entries=8\n# Consultar caché de escritura volátil (feature 0x06) y APST (0x0c):\nsudo nvme get-feature ${config.devicePath || '/dev/nvme0n1'} -f 0x06 -H\nsudo nvme get-feature ${config.devicePath || '/dev/nvme0n1'} -f 0x0c -H`,
+      snippet: `sudo nvme smart-log "${safeDev}"\nsudo nvme error-log "${safeDev}" --log-entries=8\n# Consultar caché de escritura volátil (feature 0x06) y APST (0x0c):\nsudo nvme get-feature "${safeDev}" -f 0x06 -H\nsudo nvme get-feature "${safeDev}" -f 0x0c -H`,
     },
     {
       id: 'hdparm-sdparm',
@@ -1829,7 +1880,7 @@ export function buildXtuneBundle(
         'Herramientas clásicas de ajuste ATA/SATA (`hdparm`) y SCSI/SAS (`sdparm`). NO hablan protocolo NVMe nativo.',
       nvmeNote:
         'Importante: en `/dev/nvmeXnY` no uses `hdparm -W` ni `sdparm` (devuelven error IOCTL). Usa `nvme-cli` para NVMe (`nvme set-feature -f 0x06` para Write Cache) y reserva `hdparm`/`sdparm` solo si el servidor tiene discos SATA/SAS secundarios o cabinas HBA.',
-      snippet: `# En NVMe nativo (equivalente a hdparm -W1 / sdparm --set=WCE):\nsudo nvme set-feature ${config.devicePath || '/dev/nvme0n1'} -f 0x06 -v 1\n# Solo en discos SATA/SAS secundarios del mismo servidor:\n# sudo hdparm -W1 -A1 /dev/sda\n# sudo sdparm --set=WCE /dev/sdb`,
+      snippet: `# En NVMe nativo (equivalente a hdparm -W1 / sdparm --set=WCE):\nsudo nvme set-feature "${safeDev}" -f 0x06 -v 1\n# Solo en discos SATA/SAS secundarios del mismo servidor:\n# sudo hdparm -W1 -A1 /dev/sda\n# sudo sdparm --set=WCE /dev/sdb`,
     },
     {
       id: 'tuned-irq',
@@ -1863,7 +1914,7 @@ export function buildXtuneBundle(
         'Telemetría real de colas blk-mq (`r_await`, `w_await`, `aqu-sz`, `rareq-sz`) para validar en producción el efecto de tu alineación y xTune.',
       nvmeNote:
         'Comprueba que `wareq-sz` se acerque a múltiplos de `optimal_io_size` y que `w_await` se mantenga bajo en picos de escritura.',
-      snippet: `iostat -xz -d 1 ${config.devicePath || '/dev/nvme0n1'}`,
+      snippet: `iostat -xz -d 1 "${safeDev}"`,
     },
   ];
 

@@ -2,20 +2,12 @@ import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import type { GeometryCalculationResult, OptimizerConfig, SsdHardwareProfile } from '../types/nvme';
 import { formatNumber } from './geometryEngine';
-
-function slugifyModel(model: string): string {
-  return (
-    model
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, 48) || 'nvme-ssd'
-  );
-}
+import { escapeHtml, sanitizeHttpUrl, slugifyModel } from './sanitize';
+import { downloadBlob } from './browserUtils';
 
 export function getSuggestedBaseFilename(profile: SsdHardwareProfile, config: OptimizerConfig): string {
   const datePart = new Date().toISOString().slice(0, 10);
-  return `nvme-cheatsheet-${slugifyModel(profile.modelName)}-${config.lbaSize === 4096 ? '4kn' : '512e'}-${datePart}`;
+  return `nvme-cheatsheet-${slugifyModel(profile.modelName, 48)}-${config.lbaSize === 4096 ? '4kn' : '512e'}-${datePart}`;
 }
 
 export function downloadBashScript(
@@ -23,16 +15,9 @@ export function downloadBashScript(
   profile: SsdHardwareProfile,
   config: OptimizerConfig
 ): void {
-  const filename = `${slugifyModel(profile.modelName)}-${config.lbaSize === 4096 ? '4kn' : '512e'}-align.sh`;
+  const filename = `${slugifyModel(profile.modelName, 48)}-${config.lbaSize === 4096 ? '4kn' : '512e'}-align.sh`;
   const blob = new Blob([bashScript], { type: 'text/x-shellscript;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  downloadBlob(blob, filename);
 }
 
 /**
@@ -217,22 +202,7 @@ export function downloadCheatSheetPdf(
 ): void {
   const blob = generateCheatSheetPdfBlob(config, profile, calc);
   const filename = `${getSuggestedBaseFilename(profile, config)}.pdf`;
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
-}
-
-function escapeHtml(str: string): string {
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+  downloadBlob(blob, filename);
 }
 
 /**
@@ -269,9 +239,13 @@ export function generateCheatSheetHtml(
     )
     .join('\n');
 
+  const safeSources = profile.sources
+    .map((s) => ({ title: s.title, uri: sanitizeHttpUrl(s.uri) }))
+    .filter((s): s is { title: string; uri: string } => Boolean(s.uri));
+
   const sourcesHtml =
-    profile.sources.length > 0
-      ? `<ul>${profile.sources
+    safeSources.length > 0
+      ? `<ul>${safeSources
           .map(
             (s) =>
               `<li><a href="${escapeHtml(s.uri)}">${escapeHtml(s.title)}</a></li>`

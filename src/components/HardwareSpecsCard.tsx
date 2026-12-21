@@ -2,6 +2,7 @@ import React from 'react';
 import { ExternalLink, AlertTriangle, Info, ShieldAlert } from 'lucide-react';
 import type { GeometryCalculationResult, SpecConfidence, SsdHardwareProfile } from '../types/nvme';
 import { formatNumber } from '../lib/geometryEngine';
+import { sanitizeHttpUrl } from '../lib/sanitize';
 
 interface HardwareSpecsCardProps {
   profile: SsdHardwareProfile;
@@ -326,32 +327,39 @@ export function HardwareSpecsCard({
             )}
 
             {/* Verified Web Grounding Sources */}
-            <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800/80">
-              <div className="text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">
-                Fuentes consultadas ({profile.sources.length})
-              </div>
-              {profile.sources.length > 0 ? (
-                <ul className="flex flex-wrap gap-x-4 gap-y-1.5 text-xs">
-                  {profile.sources.map((src) => (
-                    <li key={src.uri}>
-                      <a
-                        href={src.uri}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline"
-                      >
-                        <span className="max-w-xs truncate">{src.title}</span>
-                        <ExternalLink className="w-3 h-3 shrink-0" />
-                      </a>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Perfil local cargado. Pulsa «Buscar especificaciones y optimizar» para consultar fuentes web en vivo.
-                </p>
-              )}
-            </div>
+            {(() => {
+              const safeSources = profile.sources
+                .map((src) => ({ title: src.title, uri: sanitizeHttpUrl(src.uri) }))
+                .filter((src): src is { title: string; uri: string } => Boolean(src.uri));
+              return (
+                <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800/80">
+                  <div className="text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">
+                    Fuentes consultadas ({safeSources.length})
+                  </div>
+                  {safeSources.length > 0 ? (
+                    <ul className="flex flex-wrap gap-x-4 gap-y-1.5 text-xs">
+                      {safeSources.map((src) => (
+                        <li key={src.uri}>
+                          <a
+                            href={src.uri}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline"
+                          >
+                            <span className="max-w-xs truncate">{src.title}</span>
+                            <ExternalLink className="w-3 h-3 shrink-0" />
+                          </a>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Perfil local cargado. Pulsa «Buscar especificaciones y optimizar» para consultar fuentes web en vivo.
+                    </p>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         </>
       )}

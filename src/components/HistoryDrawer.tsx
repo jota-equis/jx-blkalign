@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Clock, Cloud, RotateCcw, Trash2, X } from 'lucide-react';
 import type { SavedOptimization } from '../types/nvme';
 import type { CloudOptimizationRecord } from '../lib/firebaseClient';
+import { formatStackSummary } from '../lib/sanitize';
 
 interface HistoryDrawerProps {
   isOpen: boolean;
@@ -31,6 +32,22 @@ export function HistoryDrawer({
   const [tab, setTab] = useState<'cloud' | 'local'>(isSignedIn ? 'cloud' : 'local');
   const [confirmClear, setConfirmClear] = useState(false);
 
+  useEffect(() => {
+    if (isOpen) {
+      setTab(isSignedIn ? 'cloud' : 'local');
+      setConfirmClear(false);
+    }
+  }, [isOpen, isSignedIn]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
   return (
@@ -39,8 +56,12 @@ export function HistoryDrawer({
       role="dialog"
       aria-modal="true"
       aria-label="Historial de optimizaciones NVMe"
+      onClick={onClose}
     >
-      <div className="w-full max-w-md h-full bg-white dark:bg-[#111827] border-l border-slate-200 dark:border-slate-800 flex flex-col">
+      <div
+        className="w-full max-w-md h-full bg-white dark:bg-[#111827] border-l border-slate-200 dark:border-slate-800 flex flex-col"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 space-y-3">
           <div className="flex items-center justify-between">
             <div>
@@ -168,14 +189,12 @@ export function HistoryDrawer({
           ) : (
             localEntries.map((entry) => {
               const dt = new Date(entry.timestamp);
-              const stackSummary =
-                [
-                  entry.config.stack.raidMdadm ? `RAID${entry.config.raidLevel}` : null,
-                  entry.config.stack.luks2 ? 'LUKS2' : null,
-                  entry.config.stack.lvm ? 'LVM' : null,
-                ]
-                  .filter(Boolean)
-                  .join('+') || 'GPT';
+              const stackSummary = formatStackSummary({
+                raid: entry.config.stack.raidMdadm,
+                raidLevel: entry.config.raidLevel,
+                luks2: entry.config.stack.luks2,
+                lvm: entry.config.stack.lvm,
+              });
               return (
                 <div
                   key={entry.id}

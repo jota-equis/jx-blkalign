@@ -4,7 +4,8 @@ import {
   onAuthStateChanged,
   type User,
 } from 'firebase/auth';
-import { auth, ensureUserProfile } from './firebaseClient';
+import { auth, clearUserProfileSyncCache, ensureUserProfile } from './firebaseClient';
+import { sanitizeHttpUrl } from './sanitize';
 
 export const SCOPES = ['https://www.googleapis.com/auth/drive.file'];
 
@@ -62,7 +63,9 @@ export function getCachedDriveToken(): string | null {
 }
 
 export async function signOutGoogleDrive(): Promise<void> {
+  const uid = auth.currentUser?.uid;
   await auth.signOut();
+  clearUserProfileSyncCache(uid);
   cachedAccessToken = null;
 }
 
@@ -113,11 +116,13 @@ export async function uploadPdfToGoogleDrive(
   }
 
   const data = await res.json();
+  const safeId = encodeURIComponent(String(data.id ?? ''));
+  const fallbackUrl = `https://drive.google.com/file/d/${safeId}/view`;
   return {
-    id: data.id,
-    name: data.name,
-    mimeType: data.mimeType,
-    webViewLink: data.webViewLink || `https://drive.google.com/file/d/${data.id}/view`,
+    id: String(data.id ?? ''),
+    name: String(data.name ?? safeName),
+    mimeType: String(data.mimeType ?? 'application/pdf'),
+    webViewLink: sanitizeHttpUrl(data.webViewLink) ?? fallbackUrl,
   };
 }
 
@@ -161,10 +166,12 @@ export async function createGoogleDocCheatSheet(
   }
 
   const data = await res.json();
+  const safeId = encodeURIComponent(String(data.id ?? ''));
+  const fallbackUrl = `https://docs.google.com/document/d/${safeId}/edit`;
   return {
-    id: data.id,
-    name: data.name,
-    mimeType: data.mimeType,
-    webViewLink: data.webViewLink || `https://docs.google.com/document/d/${data.id}/edit`,
+    id: String(data.id ?? ''),
+    name: String(data.name ?? cleanTitle),
+    mimeType: String(data.mimeType ?? 'application/vnd.google-apps.document'),
+    webViewLink: sanitizeHttpUrl(data.webViewLink) ?? fallbackUrl,
   };
 }

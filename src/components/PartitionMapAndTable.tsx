@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -110,74 +110,87 @@ export function PartitionMapAndTable({
     setSelectedId(firstId);
   };
 
-  // Build proportional visual segments with minimum readable width
-  const gptStart = '0';
-  const gptEnd = (BigInt(calc.gptHeaderReservedSectors) - 1n).toString();
-  const opStart = calc.usableSectors;
-  const opEnd = (BigInt(calc.totalSectors) - 1n).toString();
-  const opOffsetMiB = Math.round((Number(calc.usableSectors) * calc.lbaSize) / (1024 * 1024));
+  // Build proportional visual segments memoized against calc so hovering never rebuilds BigInt maps
+  const { gptEnd, opStart, opEnd, opOffsetMiB, segmentDetails } = useMemo(() => {
+    const gptStart = '0';
+    const computedGptEnd = (BigInt(calc.gptHeaderReservedSectors) - 1n).toString();
+    const computedOpStart = calc.usableSectors;
+    const computedOpEnd = (BigInt(calc.totalSectors) - 1n).toString();
+    const computedOpOffsetMiB = Math.round((Number(calc.usableSectors) * calc.lbaSize) / (1024 * 1024));
 
-  const segmentDetails = new Map<string, InspectedSegment>();
-  segmentDetails.set('gpt-header', {
-    id: 'gpt-header',
-    label: 'Cabecera GPT + Relleno de Alineación',
-    mount: 'Reservado sistema',
-    startSector: gptStart,
-    endSector: gptEnd,
-    offsetMiB: 0,
-    sizeText: `${calc.gptHeaderReservedMiB} MiB`,
-    detail: `1 × A (${formatNumber(calc.gptHeaderReservedSectors)} sectores). Garantiza que la partición #1 comience exactamente en el límite físico A.`,
-  });
-
-  for (const p of calc.partitions) {
-    segmentDetails.set(p.id, {
-      id: p.id,
-      label: `#${p.index} ${p.name}`,
-      mount: p.mountPoint,
-      startSector: p.startSector,
-      endSector: p.endSector,
-      offsetMiB: p.offsetMiB,
-      sizeText:
-        p.sizeGiB >= 1
-          ? `${p.sizeGiB.toFixed(2)} GiB (${formatNumber(p.sizeMiB)} MiB)`
-          : `${formatNumber(p.sizeMiB)} MiB`,
-      detail:
-        p.nandAudit.status === 'critical'
-          ? `ALERTA NAND: ${p.nandAudit.issues[0]?.title || 'Frontera crítica interrumpida'} · Nodo ${p.deviceNodeSuffix}`
-          : `${formatNumber(p.alignmentUnits)} × A exactos · Código GPT ${p.typeCode} · Nodo ${p.deviceNodeSuffix}`,
-      partition: p,
+    const map = new Map<string, InspectedSegment>();
+    map.set('gpt-header', {
+      id: 'gpt-header',
+      label: 'Cabecera GPT + Relleno de Alineación',
+      mount: 'Reservado sistema',
+      startSector: gptStart,
+      endSector: computedGptEnd,
+      offsetMiB: 0,
+      sizeText: `${calc.gptHeaderReservedMiB} MiB`,
+      detail: `1 × A (${formatNumber(calc.gptHeaderReservedSectors)} sectores). Garantiza que la partición #1 comience exactamente en el límite físico A.`,
     });
-  }
 
-  if (BigInt(calc.unallocatedUsableSectors) > 0n) {
-    const lastPart = calc.partitions[calc.partitions.length - 1];
-    const freeStart = lastPart
-      ? (BigInt(lastPart.endSector) + 1n).toString()
-      : calc.gptHeaderReservedSectors;
-    const freeEnd = (BigInt(calc.usableSectors) - 1n).toString();
-    const freeOffsetMiB = Math.round((Number(freeStart) * calc.lbaSize) / (1024 * 1024));
-    segmentDetails.set('unallocated-usable', {
-      id: 'unallocated-usable',
-      label: 'Espacio útil sin asignar',
-      mount: 'Libre dentro de límite útil',
-      startSector: freeStart,
-      endSector: freeEnd,
-      offsetMiB: freeOffsetMiB,
-      sizeText: `${calc.unallocatedUsableGiB.toFixed(2)} GiB`,
-      detail: 'Puedes asignarlo marcando una partición como «Resto útil».',
+    let maxEndExclusive = BigInt(calc.gptHeaderReservedSectors);
+    for (const p of calc.partitions) {
+      const countBig = BigInt(p.sectorCount);
+      if (countBig > 0n) {
+        const endExcl = BigInt(p.startSector) + countBig;
+        if (endExcl > maxEndExclusive) maxEndExclusive = endExcl;
+      }
+      map.set(p.id, {
+        id: p.id,
+        label: `#${p.index} ${p.name}`,
+        mount: p.mountPoint,
+        startSector: p.startSector,
+        endSector: p.endSector,
+        offsetMiB: p.offsetMiB,
+        sizeText:
+          p.sizeGiB >= 1
+            ? `${p.sizeGiB.toFixed(2)} GiB (${formatNumber(p.sizeMiB)} MiB)`
+            : `${formatNumber(p.sizeMiB)} MiB`,
+        detail:
+          p.nandAudit.status === 'critical'
+            ? `ALERTA NAND: ${p.nandAudit.issues[0]?.title || 'Frontera crítica interrumpida'} · Nodo ${p.deviceNodeSuffix}`
+            : `${formatNumber(p.alignmentUnits)} × A exactos · Código GPT ${p.typeCode} · Nodo ${p.deviceNodeSuffix}`,
+        partition: p,
+      });
+    }
+
+    if (BigInt(calc.unallocatedUsableSectors) > 0n) {
+      const freeStart = maxEndExclusive.toString();
+      const freeEnd = (BigInt(calc.usableSectors) - 1n).toString();
+      const freeOffsetMiB = Math.round((Number(freeStart) * calc.lbaSize) / (1024 * 1024));
+      map.set('unallocated-usable', {
+        id: 'unallocated-usable',
+        label: 'Espacio útil sin asignar',
+        mount: 'Libre dentro de límite útil',
+        startSector: freeStart,
+        endSector: freeEnd,
+        offsetMiB: freeOffsetMiB,
+        sizeText: `${calc.unallocatedUsableGiB.toFixed(2)} GiB`,
+        detail: 'Puedes asignarlo marcando una partición como «Resto útil».',
+      });
+    }
+
+    map.set('op-reserve', {
+      id: 'op-reserve',
+      label: 'Over-Provisioning (OP) Estático',
+      mount: 'Sin particionar (FTL / Wear Leveling)',
+      startSector: computedOpStart,
+      endSector: computedOpEnd,
+      offsetMiB: computedOpOffsetMiB,
+      sizeText: `${calc.opReservedGiB.toFixed(2)} GiB (${calc.opActualPercent.toFixed(2)}%)`,
+      detail: `${formatNumber(calc.opReservedSectors)} sectores libres al final del disco + tabla GPT secundaria. Reduce WAF y estabiliza IOPS sostenidos.`,
     });
-  }
 
-  segmentDetails.set('op-reserve', {
-    id: 'op-reserve',
-    label: 'Over-Provisioning (OP) Estático',
-    mount: 'Sin particionar (FTL / Wear Leveling)',
-    startSector: opStart,
-    endSector: opEnd,
-    offsetMiB: opOffsetMiB,
-    sizeText: `${calc.opReservedGiB.toFixed(2)} GiB (${calc.opActualPercent.toFixed(2)}%)`,
-    detail: `${formatNumber(calc.opReservedSectors)} sectores libres al final del disco + tabla GPT secundaria. Reduce WAF y estabiliza IOPS sostenidos.`,
-  });
+    return {
+      gptEnd: computedGptEnd,
+      opStart: computedOpStart,
+      opEnd: computedOpEnd,
+      opOffsetMiB: computedOpOffsetMiB,
+      segmentDetails: map,
+    };
+  }, [calc]);
 
   const activeInspection =
     (selectedId && segmentDetails.get(selectedId)) ||

@@ -1,4 +1,5 @@
 import type { GeometryCalculationResult, OptimizerConfig, SsdHardwareProfile } from '../types/nvme';
+import { sanitizeLinuxDevicePath, sanitizeMountPoint } from './sanitize';
 
 export type BenchmarkTool = 'fio' | 'iozone';
 
@@ -327,10 +328,14 @@ export function simulateBenchmark(
     };
   });
 
-  // Exact reproducible CLI commands for fio or iozone
-  const targetMount = calc.partitions.find((p) => !p.isEfi)?.mountPoint || '/srv/data';
-  const targetFile = `${targetMount.replace(/\/$/, '')}/bench_test.dat`;
-  const devNode = calc.partitions.find((p) => !p.isEfi)?.deviceNodeSuffix || config.devicePath;
+  // Exact reproducible CLI commands for fio or iozone (sanitized paths)
+  const rawMount = calc.partitions.find((p) => !p.isEfi)?.mountPoint || '/srv/data';
+  const targetMount = sanitizeMountPoint(rawMount, '/srv/data');
+  const mountPrefix = targetMount === '/' ? '' : targetMount;
+  const targetFile = `${mountPrefix}/bench_test.dat`;
+  const devNode = sanitizeLinuxDevicePath(
+    calc.partitions.find((p) => !p.isEfi)?.deviceNodeSuffix || config.devicePath
+  );
 
   let cliCommand4Kn: string;
   let cliCommand512e: string;
@@ -345,12 +350,12 @@ export function simulateBenchmark(
       : 'write';
     const ioEngine = preset.queueDepth === 1 ? 'io_uring' : 'libaio';
     const alignOffset = alignedToMasterA ? `0` : `512`;
-    cliCommand4Kn = `# 4Kn (4096 B nativo · ${alignedToMasterA ? `alineado a A=${calc.layers.masterAlignmentMiB} MiB` : 'desalineado +512 B'})\nfio --name=${preset.id}_4kn --filename=${targetFile} --size=16G --bs=${preset.blockSizeKiB}k --ioengine=${ioEngine} --direct=1 --rw=${rwFlag} --iodepth=${preset.queueDepth} --numjobs=4 --offset=${alignOffset} --blockalign=4k --group_reporting --runtime=60 --time_based`;
-    cliCommand512e = `# 512e (512 B emulado sobre ${devNode} · comparación)\nfio --name=${preset.id}_512e --filename=${targetFile} --size=16G --bs=${preset.blockSizeKiB}k --ioengine=${ioEngine} --direct=1 --rw=${rwFlag} --iodepth=${preset.queueDepth} --numjobs=4 --offset=${alignOffset} --blockalign=512 --group_reporting --runtime=60 --time_based`;
+    cliCommand4Kn = `# 4Kn (4096 B nativo · ${alignedToMasterA ? `alineado a A=${calc.layers.masterAlignmentMiB} MiB` : 'desalineado +512 B'})\nfio --name=${preset.id}_4kn --filename="${targetFile}" --size=16G --bs=${preset.blockSizeKiB}k --ioengine=${ioEngine} --direct=1 --rw=${rwFlag} --iodepth=${preset.queueDepth} --numjobs=4 --offset=${alignOffset} --blockalign=4k --group_reporting --runtime=60 --time_based`;
+    cliCommand512e = `# 512e (512 B emulado sobre ${devNode} · comparación)\nfio --name=${preset.id}_512e --filename="${targetFile}" --size=16G --bs=${preset.blockSizeKiB}k --ioengine=${ioEngine} --direct=1 --rw=${rwFlag} --iodepth=${preset.queueDepth} --numjobs=4 --offset=${alignOffset} --blockalign=512 --group_reporting --runtime=60 --time_based`;
   } else {
     const recFlag = preset.id === 'iozone-multi-record-sweep' ? '-a -n 4k -g 1m' : `-r ${preset.blockSizeKiB}k`;
-    cliCommand4Kn = `# IOzone sobre partición 4Kn alineada (${config.filesystem.toUpperCase()} en ${targetMount})\niozone -I -e -+n -i 0 -i 1 -i 2 ${recFlag} -s 16g -t 4 -F ${targetMount}/ioz_1 ${targetMount}/ioz_2 ${targetMount}/ioz_3 ${targetMount}/ioz_4`;
-    cliCommand512e = `# IOzone referencia 512e (compara picos de latencia y throughput en registros <= ${profile.pageSizeKiB.value} KiB)\niozone -I -e -+n -i 0 -i 1 -i 2 ${recFlag} -s 16g -t 4 -f ${targetFile}`;
+    cliCommand4Kn = `# IOzone sobre partición 4Kn alineada (${config.filesystem.toUpperCase()} en ${targetMount})\niozone -I -e -+n -i 0 -i 1 -i 2 ${recFlag} -s 16g -t 4 -F "${mountPrefix}/ioz_1" "${mountPrefix}/ioz_2" "${mountPrefix}/ioz_3" "${mountPrefix}/ioz_4"`;
+    cliCommand512e = `# IOzone referencia 512e (compara picos de latencia y throughput en registros <= ${profile.pageSizeKiB.value} KiB)\niozone -I -e -+n -i 0 -i 1 -i 2 ${recFlag} -s 16g -t 4 -f "${targetFile}"`;
   }
 
   const engineeringSummary = alignedToMasterA

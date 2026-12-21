@@ -10,6 +10,7 @@ import type {
   SsdHardwareProfile,
   TechnicalWarning,
 } from './src/types/nvme.ts';
+import { clampFiniteInt, sanitizeHttpUrl, stripControlChars } from './src/lib/sanitize.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -73,9 +74,17 @@ function extractJsonObject(rawText: string): Record<string, unknown> {
   const firstBrace = candidate.indexOf('{');
   const lastBrace = candidate.lastIndexOf('}');
   if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) {
-    throw new Error('La respuesta de búsqueda no contenía un objeto JSON estructurado válido.');
+    throw new Error('INVALID_JSON_RESPONSE');
   }
-  return JSON.parse(candidate.slice(firstBrace, lastBrace + 1));
+  try {
+    const parsed = JSON.parse(candidate.slice(firstBrace, lastBrace + 1));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('INVALID_JSON_RESPONSE');
+    }
+    return parsed as Record<string, unknown>;
+  } catch {
+    throw new Error('INVALID_JSON_RESPONSE');
+  }
 }
 
 function buildDerivedWarnings(profile: Omit<SsdHardwareProfile, 'warnings'>): TechnicalWarning[] {
@@ -125,10 +134,14 @@ function buildDerivedWarnings(profile: Omit<SsdHardwareProfile, 'warnings'>): Te
 // -----------------------------------------------------------------------------
 app.post('/api/ssd-lookup', async (req, res) => {
   try {
-    const modelQuery = typeof req.body?.modelQuery === 'string' ? req.body.modelQuery.trim() : '';
-    const userCapacityGB = req.body?.nominalCapacityGB ? Number(req.body.nominalCapacityGB) : undefined;
+    const modelQuery = stripControlChars(req.body?.modelQuery, 160);
+    const rawCap = req.body?.nominalCapacityGB;
+    const parsedCap = rawCap !== undefined && rawCap !== null && rawCap !== '' ? Number(rawCap) : NaN;
+    const userCapacityGB = Number.isFinite(parsedCap) && parsedCap > 0
+      ? clampFiniteInt(parsedCap, 64, 100000, 1000)
+      : undefined;
 
-    if (!modelQuery || modelQuery.length < 2 || modelQuery.length > 160) {
+    if (!modelQuery || modelQuery.length < 2) {
       return res.status(400).json({
         error: 'Introduce un modelo o SKU de SSD NVMe válido (entre 2 y 160 caracteres).',
       });
@@ -190,26 +203,39 @@ Busca primero en techpowerup.com/ssd-specs y en el datasheet oficial del fabrica
       });
     }
 
-    const parsed = extractJsonObject(rawText) as Record<string, any>;
+    let parsed: Record<string, any>;
+    try {
+      parsed = extractJsonObject(rawText) as Record<string, any>;
+    } catch {
+      return res.status(502).json({
+        error: 'La respuesta de búsqueda no contenía un formato estructurado válido. Inténtalo de nuevo.',
+      });
+    }
 
     const rawChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
     const seenUris = new Set<string>();
     const sources: GroundingSource[] = [];
     for (const chunk of rawChunks) {
-      const uri = chunk?.web?.uri;
-      const title = chunk?.web?.title;
-      if (uri && !seenUris.has(uri)) {
-        seenUris.add(uri);
+      const safeUri = sanitizeHttpUrl(chunk?.web?.uri, 512);
+      const safeTitle = stripControlChars(chunk?.web?.title, 180);
+      if (safeUri && !seenUris.has(safeUri)) {
+        seenUris.add(safeUri);
         sources.push({
-          title: title || uri,
-          uri,
+          title: safeTitle || safeUri,
+          uri: safeUri,
         });
       }
+      if (sources.length >= 12) break;
     }
 
-    const nominalCapacityGB = parseNumber(
-      parsed.nominalCapacityGB?.value,
-      userCapacityGB && userCapacityGB > 0 ? userCapacityGB : 1000
+    const nominalCapacityGB = clampFiniteInt(
+      parseNumber(
+        parsed.nominalCapacityGB?.value,
+        userCapacityGB && userCapacityGB > 0 ? userCapacityGB : 1000
+      ),
+      64,
+      100000,
+      userCapacityGB ?? 1000
     );
 
     const rawSectorsStr = String(parsed.defaultTotalSectors512?.value ?? '').replace(/[^\d]/g, '');
@@ -354,9 +380,8 @@ Busca primero en techpowerup.com/ssd-specs y en el datasheet oficial del fabrica
 // -----------------------------------------------------------------------------
 app.post('/api/chat', async (req, res) => {
   try {
-    const messages = Array.isArray(req.body?.messages) ? req.body.messages : [];
-    const contextSummary =
-      typeof req.body?.contextSummary === 'string' ? req.body.contextSummary.slice(0, 3000) : '';
+    const messages = Array.isArray(req.body?.messages) ? req.body.messages.slice(-40) : [];
+    const contextSummary = stripControlChars(req.body?.contextSummary, 3000);
     const fastMode = Boolean(req.body?.fastMode);
 
     if (messages.length === 0) {
@@ -374,8 +399,9 @@ app.post('/api/chat', async (req, res) => {
       )
       .map((m: any) => ({
         role: m.role as 'user' | 'model',
-        parts: [{ text: m.text.trim().slice(0, 4000) }],
-      }));
+        parts: [{ text: m.text.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').trim().slice(0, 4000) }],
+      }))
+      .filter((m: any) => m.parts[0].text.length > 0);
 
     if (sanitizedHistory.length === 0 || sanitizedHistory[sanitizedHistory.length - 1].role !== 'user') {
       return res.status(400).json({ error: 'El último mensaje debe ser del usuario.' });
