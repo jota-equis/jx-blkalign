@@ -11,17 +11,45 @@ import type {
   TechnicalWarning,
 } from './src/types/nvme.ts';
 import { clampFiniteInt, sanitizeHttpUrl, stripControlChars } from './src/lib/sanitize.ts';
+import {
+  buildAllowedOrigins,
+  CHAT_SYSTEM_INSTRUCTION,
+  createAppCheckMiddleware,
+  createDefaultAppCheckVerifier,
+  createDefaultIdTokenVerifier,
+  createGeminiRateLimitMiddleware,
+  createOriginCheckMiddleware,
+  createPreAuthIpRateLimitMiddleware,
+  InMemoryRateLimiter,
+  loadFirebaseAppletConfig,
+  loadRateLimitConfig,
+  sanitizeChatPayload,
+  type AppCheckVerifier,
+  type IdTokenVerifier,
+  type RateLimitConfig,
+} from './src/lib/serverSecurity.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const app = express();
-app.use(express.json({ limit: '1mb' }));
+const PORT = clampFiniteInt(process.env.PORT, 1, 65535, 3000);
+const HOST =
+  (process.env.HOST || '').trim() ||
+  (process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
 
-const PORT = 3000;
+export interface CreateAppOptions {
+  port?: number;
+  isProduction?: boolean;
+  allowedOrigins?: Set<string>;
+  verifyAppCheckToken?: AppCheckVerifier;
+  verifyIdToken?: IdTokenVerifier;
+  rateLimiter?: InMemoryRateLimiter;
+  rateLimitConfig?: RateLimitConfig;
+  getGeminiClient?: () => GoogleGenAI;
+}
 
 // Shared standard Gemini client (server-side only)
-function getGeminiClient(): GoogleGenAI {
+function defaultGetGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY no está configurada en el entorno del servidor.');
@@ -129,10 +157,68 @@ function buildDerivedWarnings(profile: Omit<SsdHardwareProfile, 'warnings'>): Te
   return warnings;
 }
 
-// -----------------------------------------------------------------------------
-// 1. Endpoint: Web Grounded SSD Specification Lookup
-// -----------------------------------------------------------------------------
-app.post('/api/ssd-lookup', async (req, res) => {
+export function createApp(options: CreateAppOptions = {}): express.Express {
+  const app = express();
+  const isProduction = options.isProduction ?? process.env.NODE_ENV === 'production';
+  const port = options.port ?? PORT;
+
+  if (process.env.TRUST_PROXY !== undefined) {
+    const rawTrust = process.env.TRUST_PROXY.trim().toLowerCase();
+    if (rawTrust === 'true') {
+      app.set('trust proxy', 1);
+    } else if (rawTrust === 'false' || rawTrust === '0') {
+      app.set('trust proxy', false);
+    } else {
+      const hops = Number(rawTrust);
+      app.set('trust proxy', Number.isFinite(hops) && hops > 0 ? Math.round(hops) : 1);
+    }
+  } else if (isProduction || process.env.K_SERVICE) {
+    app.set('trust proxy', 1);
+  }
+
+  app.use(express.json({ limit: '1mb' }));
+
+  const firebaseConfig = loadFirebaseAppletConfig(__dirname);
+  const allowedOrigins =
+    options.allowedOrigins ??
+    buildAllowedOrigins({
+      allowedOriginsEnv: process.env.ALLOWED_ORIGINS,
+      appUrlEnv: process.env.APP_URL,
+      firebaseConfig,
+      port,
+      isProduction,
+    });
+
+  const rateLimiter = options.rateLimiter ?? new InMemoryRateLimiter();
+  const rateLimitConfig = options.rateLimitConfig ?? loadRateLimitConfig(process.env);
+  const verifyAppCheckToken =
+    options.verifyAppCheckToken ?? createDefaultAppCheckVerifier(firebaseConfig.projectId);
+  const verifyIdToken =
+    options.verifyIdToken ?? createDefaultIdTokenVerifier(firebaseConfig.projectId);
+  const getGeminiClient = options.getGeminiClient ?? defaultGetGeminiClient;
+
+  const originCheck = createOriginCheckMiddleware(allowedOrigins);
+  const preAuthIpThrottle = createPreAuthIpRateLimitMiddleware(
+    rateLimiter,
+    rateLimitConfig.preAuthPerMin
+  );
+  const requireAppCheck = createAppCheckMiddleware({
+    verifyAppCheckToken,
+    verifyIdToken,
+  });
+  const lookupRateLimit = createGeminiRateLimitMiddleware(
+    'ssd-lookup',
+    rateLimiter,
+    rateLimitConfig
+  );
+  const chatRateLimit = createGeminiRateLimitMiddleware('chat', rateLimiter, rateLimitConfig);
+
+  app.use('/api', originCheck);
+
+  // -----------------------------------------------------------------------------
+  // 1. Endpoint: Web Grounded SSD Specification Lookup
+  // -----------------------------------------------------------------------------
+  app.post('/api/ssd-lookup', preAuthIpThrottle, requireAppCheck, lookupRateLimit, async (req, res) => {
   try {
     const modelQuery = stripControlChars(req.body?.modelQuery, 160);
     const rawCap = req.body?.nominalCapacityGB;
@@ -378,52 +464,23 @@ Busca primero en techpowerup.com/ssd-specs y en el datasheet oficial del fabrica
 // -----------------------------------------------------------------------------
 // 2. Endpoint: Multi-Turn Gemini Linux Storage Architect Chatbot
 // -----------------------------------------------------------------------------
-app.post('/api/chat', async (req, res) => {
+app.post('/api/chat', preAuthIpThrottle, requireAppCheck, chatRateLimit, async (req, res) => {
   try {
-    const messages = Array.isArray(req.body?.messages) ? req.body.messages.slice(-40) : [];
-    const contextSummary = stripControlChars(req.body?.contextSummary, 3000);
     const fastMode = Boolean(req.body?.fastMode);
+    const sanitized = sanitizeChatPayload(req.body?.messages, req.body?.contextSummary);
 
-    if (messages.length === 0) {
-      return res.status(400).json({ error: 'Se requiere al menos un mensaje en la conversación.' });
-    }
-
-    const sanitizedHistory = messages
-      .slice(-24)
-      .filter(
-        (m: any) =>
-          m &&
-          (m.role === 'user' || m.role === 'model') &&
-          typeof m.text === 'string' &&
-          m.text.trim().length > 0
-      )
-      .map((m: any) => ({
-        role: m.role as 'user' | 'model',
-        parts: [{ text: m.text.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').trim().slice(0, 4000) }],
-      }))
-      .filter((m: any) => m.parts[0].text.length > 0);
-
-    if (sanitizedHistory.length === 0 || sanitizedHistory[sanitizedHistory.length - 1].role !== 'user') {
-      return res.status(400).json({ error: 'El último mensaje debe ser del usuario.' });
+    if (!sanitized.ok) {
+      return res.status(400).json({ error: sanitized.error });
     }
 
     const ai = getGeminiClient();
     const modelName = fastMode ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen';
 
-    const systemInstruction = `Eres un Arquitecto Senior de Almacenamiento Linux y Especialista en Hardware NVMe/NAND dentro de la aplicación "NVMe Alignment & Geometry Optimizer".
-Tu rol:
-- Resolver dudas técnicas sobre alineación física NAND (páginas, planos, Erase Blocks / Superblocks), formatos LBA 4Kn vs 512e, Over-Provisioning estático, WAF, LUKS2, LVM, mdadm RAID, XFS, Ext4, Btrfs, F2FS, ZFS (ashift), fio e iozone.
-- Responde en el idioma en que te escriba el usuario (por defecto español), de forma directa, rigurosa, concisa y práctica, incluyendo comandos Linux exactos cuando aporten valor.
-- Nunca inventes datos no verificados como hechos confirmados; indica siempre cómo comprobarlo con nvme-cli, lsblk o sysfs.
-
-Contexto actual de la configuración abierta en la herramienta del usuario:
-${contextSummary || 'Sin perfil cargado.'}`;
-
     const response = await ai.models.generateContent({
       model: modelName,
-      contents: sanitizedHistory,
+      contents: sanitized.contents,
       config: {
-        systemInstruction,
+        systemInstruction: CHAT_SYSTEM_INSTRUCTION,
       },
     });
 
@@ -450,9 +507,14 @@ ${contextSummary || 'Sin perfil cargado.'}`;
       error: err?.message || 'Error al procesar la respuesta del chatbot.',
     });
   }
-});
+  });
 
-async function startServer() {
+  return app;
+}
+
+export async function startServer() {
+  const app = createApp();
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -468,9 +530,14 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`NVMe Alignment & Geometry Optimizer listening on http://0.0.0.0:${PORT}`);
+  return app.listen(PORT, HOST, () => {
+    console.log(`NVMe Alignment & Geometry Optimizer listening on http://${HOST}:${PORT}`);
   });
 }
 
-startServer();
+const isMainModule =
+  typeof process.argv[1] === 'string' && path.resolve(process.argv[1]) === __filename;
+
+if (isMainModule) {
+  void startServer();
+}
