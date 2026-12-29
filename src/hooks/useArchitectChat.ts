@@ -6,6 +6,7 @@ import type {
   SsdHardwareProfile,
 } from '../types/nvme';
 import {
+  auth,
   clearCloudChatMessages,
   loadCloudChatMessages,
   saveChatMessageToCloud,
@@ -105,6 +106,12 @@ export function useArchitectChat(
       const trimmed = textToSend.trim();
       if (!trimmed || isSending) return;
 
+      const currentUser = auth.currentUser ?? authUser;
+      if (!currentUser) {
+        setError('Inicia sesión con Google en la barra superior para usar el Arquitecto Linux Chat.');
+        return;
+      }
+
       setError(null);
       const userTurn: ChatTurn = { id: `u-${Date.now()}`, role: 'user', text: trimmed };
       const nextHistory = [
@@ -114,24 +121,39 @@ export function useArchitectChat(
       setMessages((prev) => [...prev, userTurn]);
       setIsSending(true);
 
-      if (authUser) {
-        void saveChatMessageToCloud(authUser, 'user', trimmed, profile.modelName).catch((err) => {
-          console.error('Error guardando mensaje del usuario en Firestore:', err);
-        });
-      }
+      void saveChatMessageToCloud(currentUser, 'user', trimmed, profile.modelName).catch((err) => {
+        console.error('Error guardando mensaje del usuario en Firestore:', err);
+      });
 
       try {
-        const res = await fetch('/api/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            messages: nextHistory.map(({ role, text }) => ({ role, text })),
-            contextSummary: buildContextSummary(),
-            fastMode,
-          }),
+        const payload = JSON.stringify({
+          messages: nextHistory.map(({ role, text }) => ({ role, text })),
+          contextSummary: buildContextSummary(),
+          fastMode,
         });
+
+        const sendChatRequest = async (forceRefresh: boolean) => {
+          const idToken = await currentUser.getIdToken(forceRefresh);
+          return fetch('/api/chat', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: payload,
+          });
+        };
+
+        let res = await sendChatRequest(false);
+        if (res.status === 401) {
+          res = await sendChatRequest(true);
+        }
+
         const data = await res.json();
         if (!res.ok) {
+          if (res.status === 401) {
+            throw new Error('Tu sesión ha expirado. Inicia sesión con Google para continuar.');
+          }
           throw new Error(data?.error || `Error del servidor (${res.status})`);
         }
 
@@ -142,13 +164,11 @@ export function useArchitectChat(
         };
         setMessages((prev) => [...prev, modelTurn]);
 
-        if (authUser) {
-          void saveChatMessageToCloud(authUser, 'model', data.reply, profile.modelName).catch(
-            (err) => {
-              console.error('Error guardando respuesta del modelo en Firestore:', err);
-            }
-          );
-        }
+        void saveChatMessageToCloud(currentUser, 'model', data.reply, profile.modelName).catch(
+          (err) => {
+            console.error('Error guardando respuesta del modelo en Firestore:', err);
+          }
+        );
       } catch (err: any) {
         setError(err?.message || 'No se pudo obtener respuesta del asistente.');
       } finally {

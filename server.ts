@@ -11,17 +11,56 @@ import type {
   TechnicalWarning,
 } from './src/types/nvme.ts';
 import { clampFiniteInt, sanitizeHttpUrl, stripControlChars } from './src/lib/sanitize.ts';
+import {
+  createFirebaseAuthMiddleware,
+  createFirebaseTokenVerifier,
+  resolveFirebaseProjectId,
+  type AuthenticatedRequest,
+  type VerifiedFirebaseUser,
+} from './server/auth.ts';
+import {
+  createRateLimitMiddleware,
+  getClientIp,
+  parsePositiveIntEnv,
+} from './server/rateLimit.ts';
+import {
+  ARCHITECT_SYSTEM_INSTRUCTION,
+  buildChatContents,
+  sanitizeChatHistory,
+} from './server/chatPrompt.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const app = express();
-app.use(express.json({ limit: '1mb' }));
+export function resolvePort(rawPort = process.env.PORT): number {
+  if (!rawPort) return 3000;
+  const parsed = Number(rawPort);
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
+    return 3000;
+  }
+  return parsed;
+}
 
-const PORT = 3000;
+export function resolveHost(rawHost = process.env.HOST): string {
+  const trimmed = rawHost?.trim();
+  return trimmed ? trimmed : '127.0.0.1';
+}
+
+export interface CreateAppOptions {
+  verifyIdToken?: (token: string) => Promise<VerifiedFirebaseUser>;
+  getGeminiClient?: () => Pick<GoogleGenAI, 'models'>;
+  rateLimits?: {
+    ssdLookupWindowMs?: number;
+    ssdLookupIpMax?: number;
+    ssdLookupUserMax?: number;
+    chatWindowMs?: number;
+    chatIpMax?: number;
+    chatUserMax?: number;
+  };
+}
 
 // Shared standard Gemini client (server-side only)
-function getGeminiClient(): GoogleGenAI {
+function getDefaultGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY no está configurada en el entorno del servidor.');
@@ -129,25 +168,104 @@ function buildDerivedWarnings(profile: Omit<SsdHardwareProfile, 'warnings'>): Te
   return warnings;
 }
 
-// -----------------------------------------------------------------------------
-// 1. Endpoint: Web Grounded SSD Specification Lookup
-// -----------------------------------------------------------------------------
-app.post('/api/ssd-lookup', async (req, res) => {
-  try {
-    const modelQuery = stripControlChars(req.body?.modelQuery, 160);
-    const rawCap = req.body?.nominalCapacityGB;
-    const parsedCap = rawCap !== undefined && rawCap !== null && rawCap !== '' ? Number(rawCap) : NaN;
-    const userCapacityGB = Number.isFinite(parsedCap) && parsedCap > 0
-      ? clampFiniteInt(parsedCap, 64, 100000, 1000)
-      : undefined;
+export function createApp(options: CreateAppOptions = {}) {
+  const app = express();
+  app.disable('x-powered-by');
 
-    if (!modelQuery || modelQuery.length < 2) {
-      return res.status(400).json({
-        error: 'Introduce un modelo o SKU de SSD NVMe válido (entre 2 y 160 caracteres).',
-      });
-    }
+  const trustProxy = process.env.TRUST_PROXY?.trim();
+  if (trustProxy === 'true') {
+    app.set('trust proxy', 1);
+  } else if (trustProxy && /^\d+$/.test(trustProxy)) {
+    app.set('trust proxy', Number(trustProxy));
+  }
 
-    const ai = getGeminiClient();
+  app.use(express.json({ limit: '1mb' }));
+
+  const verifyIdToken =
+    options.verifyIdToken ??
+    createFirebaseTokenVerifier({
+      projectId: resolveFirebaseProjectId(),
+    });
+  const requireFirebaseAuth = createFirebaseAuthMiddleware(verifyIdToken);
+  const resolveGeminiClient = options.getGeminiClient ?? getDefaultGeminiClient;
+
+  const ssdLookupWindowMs =
+    options.rateLimits?.ssdLookupWindowMs ??
+    parsePositiveIntEnv('RATE_LIMIT_SSD_LOOKUP_WINDOW_MS', 60_000);
+  const ssdLookupIpMax =
+    options.rateLimits?.ssdLookupIpMax ??
+    parsePositiveIntEnv('RATE_LIMIT_SSD_LOOKUP_IP_MAX', 10);
+  const ssdLookupUserMax =
+    options.rateLimits?.ssdLookupUserMax ??
+    parsePositiveIntEnv('RATE_LIMIT_SSD_LOOKUP_USER_MAX', 5);
+
+  const chatWindowMs =
+    options.rateLimits?.chatWindowMs ??
+    parsePositiveIntEnv('RATE_LIMIT_CHAT_WINDOW_MS', 60_000);
+  const chatIpMax =
+    options.rateLimits?.chatIpMax ??
+    parsePositiveIntEnv('RATE_LIMIT_CHAT_IP_MAX', 30);
+  const chatUserMax =
+    options.rateLimits?.chatUserMax ??
+    parsePositiveIntEnv('RATE_LIMIT_CHAT_USER_MAX', 15);
+
+  const ssdLookupIpLimiter = createRateLimitMiddleware({
+    windowMs: ssdLookupWindowMs,
+    max: ssdLookupIpMax,
+    keyPrefix: 'ssd-lookup:ip',
+    keyGenerator: (req) => getClientIp(req),
+    message:
+      'Demasiadas búsquedas de especificaciones SSD desde esta dirección IP. Espera unos segundos.',
+  });
+  const ssdLookupUserLimiter = createRateLimitMiddleware({
+    windowMs: ssdLookupWindowMs,
+    max: ssdLookupUserMax,
+    keyPrefix: 'ssd-lookup:uid',
+    keyGenerator: (req) => (req as AuthenticatedRequest).auth?.uid ?? getClientIp(req),
+    message:
+      'Has alcanzado el límite temporal de búsquedas web de SSD para tu cuenta. Inténtalo en unos segundos.',
+  });
+
+  const chatIpLimiter = createRateLimitMiddleware({
+    windowMs: chatWindowMs,
+    max: chatIpMax,
+    keyPrefix: 'chat:ip',
+    keyGenerator: (req) => getClientIp(req),
+    message: 'Demasiadas consultas al asistente desde esta dirección IP. Espera unos segundos.',
+  });
+  const chatUserLimiter = createRateLimitMiddleware({
+    windowMs: chatWindowMs,
+    max: chatUserMax,
+    keyPrefix: 'chat:uid',
+    keyGenerator: (req) => (req as AuthenticatedRequest).auth?.uid ?? getClientIp(req),
+    message:
+      'Has alcanzado el límite temporal de mensajes en el asistente para tu cuenta. Inténtalo en unos segundos.',
+  });
+
+  // -----------------------------------------------------------------------------
+  // 1. Endpoint: Web Grounded SSD Specification Lookup
+  // -----------------------------------------------------------------------------
+  app.post(
+    '/api/ssd-lookup',
+    requireFirebaseAuth,
+    ssdLookupIpLimiter,
+    ssdLookupUserLimiter,
+    async (req, res) => {
+      try {
+        const modelQuery = stripControlChars(req.body?.modelQuery, 160);
+        const rawCap = req.body?.nominalCapacityGB;
+        const parsedCap = rawCap !== undefined && rawCap !== null && rawCap !== '' ? Number(rawCap) : NaN;
+        const userCapacityGB = Number.isFinite(parsedCap) && parsedCap > 0
+          ? clampFiniteInt(parsedCap, 64, 100000, 1000)
+          : undefined;
+
+        if (!modelQuery || modelQuery.length < 2) {
+          return res.status(400).json({
+            error: 'Introduce un modelo o SKU de SSD NVMe válido (entre 2 y 160 caracteres).',
+          });
+        }
+
+        const ai = resolveGeminiClient();
 
     const systemInstruction = `Eres un ingeniero de almacenamiento NVMe especializado en arquitectura NAND flash y Linux storage stack.
 Tu tarea es buscar en la web las especificaciones reales del modelo de SSD NVMe solicitado, priorizando SIEMPRE:
@@ -358,9 +476,9 @@ Busca primero en techpowerup.com/ssd-specs y en el datasheet oficial del fabrica
     console.error('Error en /api/ssd-lookup:', err);
     const status = err?.status || err?.code;
     if (status === 403 || status === 400 || String(err?.message).includes('API_KEY')) {
-      return res.status(403).json({
+      return res.status(503).json({
         error:
-          'No se pudo autenticar con el servicio de búsqueda Gemini. Verifica la clave API en el panel Settings > Secrets.',
+          'El servicio de búsqueda de especificaciones no está disponible temporalmente. Inténtalo más tarde.',
       });
     }
     if (status === 429) {
@@ -370,89 +488,80 @@ Busca primero en techpowerup.com/ssd-specs y en el datasheet oficial del fabrica
       });
     }
     return res.status(500).json({
-      error: err?.message || 'Error interno al consultar especificaciones del SSD.',
+      error: 'Error interno al consultar especificaciones del SSD.',
     });
   }
-});
+  });
 
-// -----------------------------------------------------------------------------
-// 2. Endpoint: Multi-Turn Gemini Linux Storage Architect Chatbot
-// -----------------------------------------------------------------------------
-app.post('/api/chat', async (req, res) => {
-  try {
-    const messages = Array.isArray(req.body?.messages) ? req.body.messages.slice(-40) : [];
-    const contextSummary = stripControlChars(req.body?.contextSummary, 3000);
-    const fastMode = Boolean(req.body?.fastMode);
+  // -----------------------------------------------------------------------------
+  // 2. Endpoint: Multi-Turn Gemini Linux Storage Architect Chatbot
+  // -----------------------------------------------------------------------------
+  app.post(
+    '/api/chat',
+    requireFirebaseAuth,
+    chatIpLimiter,
+    chatUserLimiter,
+    async (req, res) => {
+      try {
+        const rawMessages = Array.isArray(req.body?.messages) ? req.body.messages : [];
+        const fastMode = Boolean(req.body?.fastMode);
 
-    if (messages.length === 0) {
-      return res.status(400).json({ error: 'Se requiere al menos un mensaje en la conversación.' });
+        if (rawMessages.length === 0) {
+          return res.status(400).json({ error: 'Se requiere al menos un mensaje en la conversación.' });
+        }
+
+        const sanitizedHistory = sanitizeChatHistory(rawMessages);
+        if (sanitizedHistory.length === 0 || sanitizedHistory[sanitizedHistory.length - 1].role !== 'user') {
+          return res.status(400).json({ error: 'El último mensaje debe ser del usuario.' });
+        }
+
+        const contents = buildChatContents(sanitizedHistory, req.body?.contextSummary);
+
+        const ai = resolveGeminiClient();
+        const modelName = fastMode ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen';
+
+        const response = await ai.models.generateContent({
+          model: modelName,
+          contents,
+          config: {
+            systemInstruction: ARCHITECT_SYSTEM_INSTRUCTION,
+          },
+        });
+
+        const reply = response.text?.trim();
+        if (!reply) {
+          return res.status(502).json({ error: 'El asistente no devolvió contenido.' });
+        }
+
+        return res.json({ reply, model: modelName });
+      } catch (err: any) {
+        console.error('Error en /api/chat:', err);
+        const status = err?.status || err?.code;
+        if (status === 403 || status === 400 || String(err?.message).includes('API_KEY')) {
+          return res.status(503).json({
+            error: 'El asistente de IA no está disponible temporalmente. Inténtalo más tarde.',
+          });
+        }
+        if (status === 429) {
+          return res.status(429).json({
+            error: 'Cuota temporal alcanzada. Inténtalo de nuevo en unos segundos.',
+          });
+        }
+        return res.status(500).json({
+          error: 'Error interno al procesar la respuesta del chatbot.',
+        });
+      }
     }
+  );
 
-    const sanitizedHistory = messages
-      .slice(-24)
-      .filter(
-        (m: any) =>
-          m &&
-          (m.role === 'user' || m.role === 'model') &&
-          typeof m.text === 'string' &&
-          m.text.trim().length > 0
-      )
-      .map((m: any) => ({
-        role: m.role as 'user' | 'model',
-        parts: [{ text: m.text.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').trim().slice(0, 4000) }],
-      }))
-      .filter((m: any) => m.parts[0].text.length > 0);
+  return app;
+}
 
-    if (sanitizedHistory.length === 0 || sanitizedHistory[sanitizedHistory.length - 1].role !== 'user') {
-      return res.status(400).json({ error: 'El último mensaje debe ser del usuario.' });
-    }
+export async function startServer() {
+  const app = createApp();
+  const port = resolvePort();
+  const host = resolveHost();
 
-    const ai = getGeminiClient();
-    const modelName = fastMode ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen';
-
-    const systemInstruction = `Eres un Arquitecto Senior de Almacenamiento Linux y Especialista en Hardware NVMe/NAND dentro de la aplicación "NVMe Alignment & Geometry Optimizer".
-Tu rol:
-- Resolver dudas técnicas sobre alineación física NAND (páginas, planos, Erase Blocks / Superblocks), formatos LBA 4Kn vs 512e, Over-Provisioning estático, WAF, LUKS2, LVM, mdadm RAID, XFS, Ext4, Btrfs, F2FS, ZFS (ashift), fio e iozone.
-- Responde en el idioma en que te escriba el usuario (por defecto español), de forma directa, rigurosa, concisa y práctica, incluyendo comandos Linux exactos cuando aporten valor.
-- Nunca inventes datos no verificados como hechos confirmados; indica siempre cómo comprobarlo con nvme-cli, lsblk o sysfs.
-
-Contexto actual de la configuración abierta en la herramienta del usuario:
-${contextSummary || 'Sin perfil cargado.'}`;
-
-    const response = await ai.models.generateContent({
-      model: modelName,
-      contents: sanitizedHistory,
-      config: {
-        systemInstruction,
-      },
-    });
-
-    const reply = response.text?.trim();
-    if (!reply) {
-      return res.status(502).json({ error: 'El asistente no devolvió contenido.' });
-    }
-
-    return res.json({ reply, model: modelName });
-  } catch (err: any) {
-    console.error('Error en /api/chat:', err);
-    const status = err?.status || err?.code;
-    if (status === 403 || status === 400 || String(err?.message).includes('API_KEY')) {
-      return res.status(403).json({
-        error: 'Clave API de Gemini no válida o sin permisos. Revísala en Settings > Secrets.',
-      });
-    }
-    if (status === 429) {
-      return res.status(429).json({
-        error: 'Cuota temporal alcanzada. Inténtalo de nuevo en unos segundos.',
-      });
-    }
-    return res.status(500).json({
-      error: err?.message || 'Error al procesar la respuesta del chatbot.',
-    });
-  }
-});
-
-async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -468,9 +577,14 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`NVMe Alignment & Geometry Optimizer listening on http://0.0.0.0:${PORT}`);
+  return app.listen(port, host, () => {
+    console.log(`NVMe Alignment & Geometry Optimizer listening on http://${host}:${port}`);
   });
 }
 
-startServer();
+const isMainModule =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isMainModule) {
+  void startServer();
+}

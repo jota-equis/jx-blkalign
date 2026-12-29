@@ -11,6 +11,7 @@ import {
   signOutGoogleDrive,
 } from './lib/googleDriveAuth';
 import {
+  auth,
   deleteCloudOptimization,
   findSsdInSharedCatalogByModel,
   incrementCatalogAnalysisCount,
@@ -273,17 +274,41 @@ export default function App() {
         }
       }
 
-      const res = await fetch('/api/ssd-lookup', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          modelQuery: query,
-          nominalCapacityGB: config.nominalCapacityGB ? Number(config.nominalCapacityGB) : undefined,
-        }),
+      const currentUser = auth.currentUser ?? googleUser;
+      if (!currentUser) {
+        setLookupError(
+          'Inicia sesión con Google para consultar nuevas especificaciones en la web con IA. Puedes seguir usando los presets y el catálogo compartido sin iniciar sesión.'
+        );
+        return;
+      }
+
+      const payload = JSON.stringify({
+        modelQuery: query,
+        nominalCapacityGB: config.nominalCapacityGB ? Number(config.nominalCapacityGB) : undefined,
       });
+
+      const sendLookupRequest = async (forceRefresh: boolean) => {
+        const idToken = await currentUser.getIdToken(forceRefresh);
+        return fetch('/api/ssd-lookup', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: payload,
+        });
+      };
+
+      let res = await sendLookupRequest(false);
+      if (res.status === 401) {
+        res = await sendLookupRequest(true);
+      }
 
       const data = await res.json();
       if (!res.ok) {
+        if (res.status === 401) {
+          throw new Error('Tu sesión ha expirado. Inicia sesión con Google para continuar.');
+        }
         throw new Error(data?.error || `Error del servidor (${res.status})`);
       }
 
@@ -574,6 +599,9 @@ export default function App() {
                       chat={architectChat}
                       isMaximized={false}
                       onToggleMaximize={handleToggleMaximizeChat}
+                      isAuthenticated={Boolean(googleUser)}
+                      isSigningIn={isSigningIn}
+                      onSignIn={() => void handleGlobalSignIn()}
                     />
                   ) : (
                     <div className="bg-white dark:bg-[#111827] border border-blue-500/40 dark:border-blue-500/40 rounded-lg px-4 py-3 flex items-center justify-between gap-3">
@@ -617,6 +645,9 @@ export default function App() {
                 isMaximized={true}
                 onToggleMaximize={handleToggleMaximizeChat}
                 onCloseToSidebar={() => setIsChatMaximized(false)}
+                isAuthenticated={Boolean(googleUser)}
+                isSigningIn={isSigningIn}
+                onSignIn={() => void handleGlobalSignIn()}
               />
             )}
 
