@@ -174,7 +174,7 @@ export function createOriginCheckMiddleware(allowedOrigins: Set<string>) {
       res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, X-Firebase-AppCheck, Authorization'
+        'Content-Type, X-Firebase-AppCheck, Authorization, X-Requested-With'
       );
       res.setHeader('Access-Control-Max-Age', '600');
 

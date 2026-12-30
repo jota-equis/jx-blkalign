@@ -32,10 +32,7 @@ import { formatStackSummary, sanitizeHttpUrl, slugifyModel } from './sanitize';
 export const firebaseApp =
   getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
-const firestoreDatabaseId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
-export const db = firestoreDatabaseId
-  ? getFirestore(firebaseApp, firestoreDatabaseId)
-  : getFirestore(firebaseApp);
+export const db = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
 
 export const auth = getAuth(firebaseApp);
 
@@ -84,6 +81,7 @@ export async function getAppCheckToken(forceRefresh = false): Promise<string | n
 export async function getApiAuthHeaders(): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    'X-Requested-With': 'NVMeOptimizer',
   };
 
   const appCheckToken = await getAppCheckToken(false);

@@ -59,10 +59,10 @@ export function HistoryDrawer({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md h-full bg-white dark:bg-[#111827] border-l border-slate-200 dark:border-slate-800 flex flex-col"
+        className="w-full max-w-md h-full bg-white dark:bg-[#0B1215] border-l border-[#E2DFD7] dark:border-slate-800 flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 space-y-3">
+        <div className="px-5 py-4 border-b border-[#E2DFD7] dark:border-slate-800 space-y-3">
           <div className="flex items-center justify-between">
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
@@ -82,13 +82,13 @@ export function HistoryDrawer({
             </button>
           </div>
 
-          <div className="grid grid-cols-2 gap-1 p-1 rounded-md bg-slate-100 dark:bg-[#090D16] border border-slate-200 dark:border-slate-800 text-xs">
+          <div className="grid grid-cols-2 gap-1 p-1 rounded-md bg-slate-100 dark:bg-[#101720] border border-[#E2DFD7] dark:border-slate-800 text-xs">
             <button
               type="button"
               onClick={() => setTab('cloud')}
               className={`py-1.5 rounded font-medium transition-colors cursor-pointer ${
                 tab === 'cloud'
-                  ? 'bg-white dark:bg-[#111827] text-blue-700 dark:text-blue-400 shadow-xs'
+                  ? 'bg-white dark:bg-[#0B1215] text-[#0057FF] dark:text-blue-400 shadow-xs'
                   : 'text-slate-600 dark:text-slate-400'
               }`}
             >
@@ -99,7 +99,7 @@ export function HistoryDrawer({
               onClick={() => setTab('local')}
               className={`py-1.5 rounded font-medium transition-colors cursor-pointer ${
                 tab === 'local'
-                  ? 'bg-white dark:bg-[#111827] text-blue-700 dark:text-blue-400 shadow-xs'
+                  ? 'bg-white dark:bg-[#0B1215] text-[#0057FF] dark:text-blue-400 shadow-xs'
                   : 'text-slate-600 dark:text-slate-400'
               }`}
             >
@@ -166,7 +166,7 @@ export function HistoryDrawer({
                           onLoadCloudEntry(entry);
                           onClose();
                         }}
-                        className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                        className="inline-flex items-center gap-1 text-xs font-medium text-[#0057FF] dark:text-blue-400 hover:underline cursor-pointer"
                       >
                         <RotateCcw className="w-3 h-3" />
                         <span>Cargar desde nube</span>
@@ -230,7 +230,7 @@ export function HistoryDrawer({
                         onLoadLocalEntry(entry);
                         onClose();
                       }}
-                      className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                      className="inline-flex items-center gap-1 text-xs font-medium text-[#0057FF] dark:text-blue-400 hover:underline cursor-pointer"
                     >
                       <RotateCcw className="w-3 h-3" />
                       <span>Cargar configuración</span>
@@ -243,7 +243,7 @@ export function HistoryDrawer({
         </div>
 
         {tab === 'local' && localEntries.length > 0 && (
-          <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B101C] flex items-center justify-between">
+          <div className="px-5 py-3.5 border-t border-[#E2DFD7] dark:border-slate-800 bg-[#F8F7F4] dark:bg-[#101720] flex items-center justify-between">
             {confirmClear ? (
               <div className="flex items-center justify-between w-full gap-2 text-xs">
                 <span className="text-rose-700 dark:text-rose-400 font-medium">

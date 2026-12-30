@@ -4,18 +4,65 @@
 @theme {
   --font-display: "Plus Jakarta Sans", system-ui, sans-serif;
   --font-sans: "IBM Plex Sans", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-mono: "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Manifesto High-Contrast Palette Tokens */
+  --color-signal-blue: #0057FF;
+  --color-porcelain: #F8F7F4;
+  --color-rich-black: #020D19;
+  --color-obsidian: #0B1215;
+  --color-midnight-blue: #101720;
+  --color-emerald-ink: #064E3B;
+  --color-cherry-cola: #9A0002;
+}
+
+:root {
+  /* Hidden Proportionality — Golden Ratio (φ) & Inverse (φ⁻¹) */
+  --phi: 1.618;
+  --phi-inv: 0.618;
+  --phi-minor: 0.382;
+  --space-phi-xs: 0.618rem;
+  --space-phi-sm: 1rem;
+  --space-phi-md: 1.618rem;
+  --space-phi-lg: 2.618rem;
+
+  /* Surface & Accent CSS Variables (Light: Porcelain + Signal Blue) */
+  --canvas-bg: #F8F7F4;
+  --surface-bg: #FFFFFF;
+  --surface-subtle: #F2F0EB;
+  --surface-border: #E2DFD7;
+  --accent-primary: #0057FF;
+  --accent-success: #064E3B;
+  --accent-danger: #9A0002;
+}
+
+.dark {
+  /* Surface & Accent CSS Variables (Dark: Rich Black + Obsidian / Midnight Blue) */
+  --canvas-bg: #020D19;
+  --surface-bg: #0B1215;
+  --surface-subtle: #101720;
+  --surface-border: #1E293B;
+  --accent-primary: #2979FF;
+  --accent-success: #10B981;
+  --accent-danger: #F43F5E;
 }
 
 @layer base {
   html {
     font-family: var(--font-sans);
     scroll-behavior: smooth;
+    background-color: var(--canvas-bg);
   }
 
   h1, h2, h3, .font-display {
     font-family: var(--font-display);
     text-wrap: balance;
+  }
+
+  pre, code, kbd, samp {
+    font-family: var(--font-mono);
+    font-variant-ligatures: contextual;
+    font-feature-settings: "calt" 1, "liga" 1;
   }
 
   .dark body {
@@ -27,17 +74,42 @@
   font-variant-numeric: tabular-nums;
 }
 
+.font-mono-ligatures {
+  font-family: var(--font-mono);
+  font-variant-ligatures: contextual;
+  font-feature-settings: "calt" 1, "liga" 1;
+}
+
+/* Golden Ratio Modular Layout Helpers */
+.phi-gap {
+  gap: var(--space-phi-md);
+}
+
+.phi-stack > * + * {
+  margin-top: var(--space-phi-md);
+}
+
+.phi-aspect {
+  aspect-ratio: 1.618 / 1;
+}
+
+@media (min-width: 1024px) {
+  .phi-sidebar {
+    width: clamp(360px, 38.2%, 448px);
+  }
+}
+
 /* Official Google Sign-In button styling */
 .gsi-material-button {
   -moz-user-select: none;
   -webkit-user-select: none;
   -ms-user-select: none;
   appearance: none;
-  background-color: #ffffff;
-  border: 1px solid #cbd5e1;
+  background-color: #FFFFFF;
+  border: 1px solid #CBD5E1;
   border-radius: 6px;
   box-sizing: border-box;
-  color: #0f172a;
+  color: #0B1215;
   cursor: pointer;
   font-family: var(--font-sans);
   font-size: 13px;
@@ -58,23 +130,23 @@
 }
 
 .dark .gsi-material-button {
-  background-color: #111827;
+  background-color: #101720;
   border-color: #334155;
-  color: #f1f5f9;
+  color: #F8F7F4;
 }
 
 .gsi-material-button:hover {
-  background-color: #f8fafc;
-  border-color: #94a3b8;
+  background-color: #F8F7F4;
+  border-color: #94A3B8;
 }
 
 .dark .gsi-material-button:hover {
-  background-color: #1e293b;
+  background-color: #172130;
   border-color: #475569;
 }
 
 .gsi-material-button:focus-visible {
-  outline: 2px solid #2563eb;
+  outline: 2px solid #0057FF;
   outline-offset: 2px;
 }
 

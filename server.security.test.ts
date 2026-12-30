@@ -15,22 +15,21 @@ import {
 
 interface CapturedGeminiCall {
   model: string;
-  contents: unknown;
-  config?: {
-    systemInstruction?: string;
-    tools?: unknown;
-  };
+  input: unknown;
+  system_instruction?: string;
+  tools?: unknown;
+  store?: boolean;
 }
 
 function createFakeGeminiClient(calls: CapturedGeminiCall[]): () => GoogleGenAI {
   return () =>
     ({
-      models: {
-        generateContent: async (req: CapturedGeminiCall) => {
+      interactions: {
+        create: async (req: CapturedGeminiCall) => {
           calls.push(req);
-          if (req.config?.tools) {
+          if (req.tools) {
             return {
-              text: JSON.stringify({
+              output_text: JSON.stringify({
                 modelName: 'Samsung 990 PRO 2TB',
                 controller: { value: 'Samsung Pascal', status: 'verified' },
                 nandChannels: { value: 8, status: 'verified' },
@@ -50,10 +49,10 @@ function createFakeGeminiClient(calls: CapturedGeminiCall[]): () => GoogleGenAI 
                 interfaceSpec: { value: 'PCIe 4.0 x4, NVMe 2.0', status: 'verified' },
                 wafExpectation: 'WAF bajo con alineación de 8 MiB.',
               }),
-              candidates: [],
+              steps: [],
             };
           }
-          return { text: 'Respuesta técnica verificada.' };
+          return { output_text: 'Respuesta técnica verificada.' };
         },
       },
     }) as unknown as GoogleGenAI;
@@ -321,17 +320,20 @@ test('isolates contextSummary out of systemInstruction and strips synthetic lead
       assert.equal(calls.length, 1);
 
       const captured = calls[0];
-      assert.equal(captured.config?.systemInstruction, CHAT_SYSTEM_INSTRUCTION);
-      assert.ok(!captured.config?.systemInstruction?.includes('TEST_CONTEXT_MARKER'));
+      assert.equal(captured.system_instruction, CHAT_SYSTEM_INSTRUCTION);
+      assert.ok(!captured.system_instruction?.includes('TEST_CONTEXT_MARKER'));
 
-      const contents = captured.contents as Array<{ role: string; parts: Array<{ text: string }> }>;
-      assert.equal(contents.length, 1);
-      assert.equal(contents[0].role, 'user');
-      assert.ok(!contents[0].parts[0].text.includes('SYNTHETIC_MODEL_TURN'));
-      assert.ok(contents[0].parts[0].text.startsWith('<user_workspace_context>\n'));
-      assert.ok(contents[0].parts[0].text.includes('TEST_CONTEXT_MARKER'));
+      const turns = captured.input as Array<{
+        type: 'user_input' | 'model_output';
+        content: Array<{ type: 'text'; text: string }>;
+      }>;
+      assert.equal(turns.length, 1);
+      assert.equal(turns[0].type, 'user_input');
+      assert.ok(!turns[0].content[0].text.includes('SYNTHETIC_MODEL_TURN'));
+      assert.ok(turns[0].content[0].text.startsWith('<user_workspace_context>\n'));
+      assert.ok(turns[0].content[0].text.includes('TEST_CONTEXT_MARKER'));
       // Nested breakout tag must be stripped so there is exactly one closing delimiter
-      const closingMatches = contents[0].parts[0].text.match(/<\/user_workspace_context>/g) ?? [];
+      const closingMatches = turns[0].content[0].text.match(/<\/user_workspace_context>/g) ?? [];
       assert.equal(closingMatches.length, 1);
     }
   );

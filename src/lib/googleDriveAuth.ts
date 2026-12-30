@@ -7,16 +7,45 @@ import {
 import { auth, clearUserProfileSyncCache, ensureUserProfile } from './firebaseClient';
 import { sanitizeHttpUrl } from './sanitize';
 
-export const SCOPES = ['https://www.googleapis.com/auth/drive.file'];
+export const SCOPES = [
+  'https://www.googleapis.com/auth/drive',
+  'https://www.googleapis.com/auth/drive.file',
+  'https://www.googleapis.com/auth/drive.readonly',
+  'https://www.googleapis.com/auth/spreadsheets',
+  'https://www.googleapis.com/auth/spreadsheets.readonly',
+  'https://www.googleapis.com/auth/tasks',
+  'https://www.googleapis.com/auth/tasks.readonly',
+];
 
-const provider = new GoogleAuthProvider();
-for (const scope of SCOPES) {
-  provider.addScope(scope);
+function buildGoogleProvider(forceConsent = false): GoogleAuthProvider {
+  const provider = new GoogleAuthProvider();
+  for (const scope of SCOPES) {
+    provider.addScope(scope);
+  }
+  if (forceConsent) {
+    provider.setCustomParameters({ prompt: 'consent' });
+  }
+  return provider;
+}
+
+const defaultProvider = buildGoogleProvider(false);
+
+export class WorkspaceAuthExpiredError extends Error {
+  constructor(
+    message = 'La sesión de Google Workspace ha expirado o requiere nuevos permisos. Vuelve a iniciar sesión con Google.'
+  ) {
+    super(message);
+    this.name = 'WorkspaceAuthExpiredError';
+  }
 }
 
 let isSigningIn = false;
 // Strictly in-memory OAuth access token cache (never persisted to localStorage/sessionStorage)
 let cachedAccessToken: string | null = null;
+
+export function clearCachedWorkspaceToken(): void {
+  cachedAccessToken = null;
+}
 
 export function initGoogleDriveAuth(
   onAuthChange: (user: User | null, hasDriveToken: boolean) => void
@@ -39,16 +68,17 @@ export function initGoogleDriveAuth(
   });
 }
 
-export async function signInWithGoogleDrive(): Promise<{
+export async function signInWithGoogleDrive(forceConsent = false): Promise<{
   user: User;
   accessToken: string;
 }> {
   try {
     isSigningIn = true;
-    const result = await signInWithPopup(auth, provider);
+    const providerToUse = forceConsent ? buildGoogleProvider(true) : defaultProvider;
+    const result = await signInWithPopup(auth, providerToUse);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
-      throw new Error('No se pudo obtener el token de acceso para Google Drive.');
+      throw new Error('No se pudo obtener el token de acceso para Google Workspace.');
     }
     cachedAccessToken = credential.accessToken;
     await ensureUserProfile(result.user);
@@ -59,6 +89,10 @@ export async function signInWithGoogleDrive(): Promise<{
 }
 
 export function getCachedDriveToken(): string | null {
+  return cachedAccessToken;
+}
+
+export function getCachedWorkspaceToken(): string | null {
   return cachedAccessToken;
 }
 

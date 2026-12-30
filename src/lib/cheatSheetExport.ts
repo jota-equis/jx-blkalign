@@ -1,7 +1,12 @@
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import type { GeometryCalculationResult, OptimizerConfig, SsdHardwareProfile } from '../types/nvme';
-import { formatNumber } from './geometryEngine';
+import { buildNvmeKernelTuningBundle, formatNumber } from './geometryEngine';
+import {
+  BENCHMARK_PRESETS,
+  simulateBenchmark,
+  type BenchmarkSimulationResult,
+} from './benchmarkEngine';
 import { escapeHtml, sanitizeHttpUrl, slugifyModel } from './sanitize';
 import { downloadBlob } from './browserUtils';
 
@@ -212,7 +217,8 @@ export function downloadCheatSheetPdf(
 export function generateCheatSheetHtml(
   config: OptimizerConfig,
   profile: SsdHardwareProfile,
-  calc: GeometryCalculationResult
+  calc: GeometryCalculationResult,
+  precomputedBenchmarks?: BenchmarkSimulationResult[]
 ): string {
   const specRows = [
     ['Controladora', profile.controller.value, profile.controller.status],
@@ -223,7 +229,23 @@ export function generateCheatSheetHtml(
     ['Página / Planos / Erase Block', `${profile.pageSizeKiB.value} KiB / ${profile.planesPerDie.value} planos / ${profile.eraseBlockMiB.value} MiB`, profile.eraseBlockMiB.status],
     ['Caché DRAM', profile.hasDram.value ? profile.dramSizeMB.value : 'Sin DRAM dedicada (HMB)', profile.hasDram.status],
     ['Resistencia (TBW)', `${formatNumber(profile.tbw.value)} TBW`, profile.tbw.status],
+    [
+      'Parámetros Kernel NVMe',
+      `optimal_io_size=${config.optimalIoSizeBytes || calc.layers.effectiveOptimalIoBytes} B · NPWG=${config.npwgSectors || 'auto'} · NPWA=${config.npwaSectors || 'auto'}`,
+      'verified',
+    ],
   ];
+
+  const boundaryRowsHtml = calc.nandValidation.checkedBoundaries
+    .map(
+      (b) => `<tr>
+      <td>${escapeHtml(b.label)}</td>
+      <td>${escapeHtml(b.sizeText)}</td>
+      <td><strong>${b.status === 'ok' ? 'OK' : b.status === 'warning' ? 'AVISO' : 'CRÍTICO'}</strong></td>
+      <td>${escapeHtml(b.detail)}</td>
+    </tr>`
+    )
+    .join('\n');
 
   const partitionRowsHtml = calc.partitions
     .map(
@@ -235,9 +257,29 @@ export function generateCheatSheetHtml(
       <td>${formatNumber(p.startSector)}</td>
       <td>${formatNumber(p.endSector)}</td>
       <td>${escapeHtml(p.typeCode)}</td>
+      <td>${p.nandAudit.status === 'ok' ? 'OK' : p.nandAudit.status === 'warning' ? 'AVISO' : 'CRÍTICO'}</td>
     </tr>`
     )
     .join('\n');
+
+  const benchmarks =
+    precomputedBenchmarks && precomputedBenchmarks.length > 0
+      ? precomputedBenchmarks
+      : BENCHMARK_PRESETS.map((preset) => simulateBenchmark(preset, config, profile, calc, true));
+
+  const benchmarkRowsHtml = benchmarks
+    .map(
+      (b) => `<tr>
+      <td>${escapeHtml(b.preset.tool.toUpperCase())} · ${escapeHtml(b.preset.shortLabel)}</td>
+      <td>${formatNumber(b.iops4Kn)} / ${formatNumber(b.iops512e)} (+${b.iopsDeltaPct}%)</td>
+      <td>${formatNumber(b.throughput4KnMBs, 1)} / ${formatNumber(b.throughput512eMBs, 1)} MB/s</td>
+      <td>${formatNumber(b.p99Latency4KnUs, 1)} / ${formatNumber(b.p99Latency512eUs, 1)} μs</td>
+      <td>${b.waf4Kn.toFixed(2)}x / ${b.waf512e.toFixed(2)}x</td>
+    </tr>`
+    )
+    .join('\n');
+
+  const kernelBundle = buildNvmeKernelTuningBundle(config, profile);
 
   const safeSources = profile.sources
     .map((s) => ({ title: s.title, uri: sanitizeHttpUrl(s.uri) }))
@@ -257,23 +299,23 @@ export function generateCheatSheetHtml(
 <html lang="es">
 <head>
   <meta charset="UTF-8" />
-  <title>NVMe Cheat Sheet — ${escapeHtml(profile.modelName)}</title>
+  <title>Resumen Completo de Alineación NVMe — ${escapeHtml(profile.modelName)}</title>
   <style>
-    body { font-family: Arial, sans-serif; color: #0f172a; line-height: 1.5; }
-    h1 { color: #0f172a; font-size: 20pt; margin-bottom: 4pt; }
-    h2 { color: #1e3a8a; font-size: 13pt; margin-top: 18pt; border-bottom: 1px solid #cbd5e1; padding-bottom: 3pt; }
-    table { width: 100%; border-collapse: collapse; margin-top: 8pt; font-size: 9.5pt; }
-    th, td { border: 1px solid #cbd5e1; padding: 6pt 8pt; text-align: left; }
-    th { background-color: #f1f5f9; font-weight: bold; }
-    pre { background-color: #f8fafc; border: 1px solid #cbd5e1; padding: 10pt; font-family: 'Courier New', monospace; font-size: 8.5pt; white-space: pre-wrap; }
+    body { font-family: Arial, sans-serif; color: #0b1215; line-height: 1.5; }
+    h1 { color: #0b1215; font-size: 20pt; margin-bottom: 4pt; }
+    h2 { color: #0057ff; font-size: 13pt; margin-top: 18pt; border-bottom: 1px solid #cbd5e1; padding-bottom: 3pt; }
+    table { width: 100%; border-collapse: collapse; margin-top: 8pt; font-size: 9pt; }
+    th, td { border: 1px solid #cbd5e1; padding: 5pt 7pt; text-align: left; }
+    th { background-color: #f8f7f4; font-weight: bold; }
+    pre { background-color: #f8f7f4; border: 1px solid #cbd5e1; padding: 10pt; font-family: 'Courier New', monospace; font-size: 8pt; white-space: pre-wrap; }
     .meta { color: #475569; font-size: 10pt; }
   </style>
 </head>
 <body>
-  <h1>NVMe Alignment &amp; Geometry Cheat Sheet</h1>
-  <p class="meta"><strong>Modelo:</strong> ${escapeHtml(profile.modelName)} · <strong>Dispositivo:</strong> ${escapeHtml(config.devicePath)} · <strong>LBA:</strong> ${calc.lbaSize} B (${calc.lbaSize === 4096 ? '4Kn' : '512e'}) · <strong>Alineación A:</strong> ${calc.layers.masterAlignmentMiB} MiB (${formatNumber(calc.layers.masterAlignmentSectors)} sectores)</p>
+  <h1>Resumen Completo de Alineación NVMe y Geometría NAND</h1>
+  <p class="meta"><strong>Modelo:</strong> ${escapeHtml(profile.modelName)} · <strong>Dispositivo:</strong> ${escapeHtml(config.devicePath)} · <strong>LBA:</strong> ${calc.lbaSize} B (${calc.lbaSize === 4096 ? '4Kn' : '512e'}) · <strong>Alineación Maestra A:</strong> ${calc.layers.masterAlignmentMiB} MiB (${formatNumber(calc.layers.masterAlignmentSectors)} sectores) · <strong>OP:</strong> ${calc.opActualPercent.toFixed(2)}%</p>
 
-  <h2>1. Ficha Técnica y Geometría NAND</h2>
+  <h2>1. Ficha Técnica, Geometría NAND y Parámetros Kernel</h2>
   <table>
     <thead><tr><th>Especificación</th><th>Valor</th><th>Origen</th></tr></thead>
     <tbody>
@@ -285,40 +327,57 @@ export function generateCheatSheetHtml(
         .join('\n')}
     </tbody>
   </table>
+  <p><strong>Justificación de Alineación A:</strong> ${escapeHtml(calc.layers.alignmentRationale)}</p>
   <p><strong>WAF esperado:</strong> ${escapeHtml(profile.wafExpectation)}</p>
 
-  <h2>2. Tabla de Particionamiento Exacto y Over-Provisioning (${calc.opActualPercent.toFixed(2)}%)</h2>
+  <h2>2. Auditoría de Fronteras Físicas NAND (${calc.nandValidation.overallStatus.toUpperCase()})</h2>
+  <table>
+    <thead><tr><th>Frontera Física</th><th>Tamaño</th><th>Estado</th><th>Diagnóstico</th></tr></thead>
+    <tbody>${boundaryRowsHtml}</tbody>
+  </table>
+
+  <h2>3. Tabla de Particionamiento Exacto (GPT) y Over-Provisioning (${calc.opActualPercent.toFixed(2)}%)</h2>
   <table>
     <thead>
-      <tr><th>Partición</th><th>Montaje</th><th>Offset</th><th>Tamaño</th><th>Sector Inicio</th><th>Sector Fin</th><th>Tipo GPT</th></tr>
+      <tr><th>Partición</th><th>Montaje</th><th>Offset</th><th>Tamaño</th><th>Sector Inicio</th><th>Sector Fin</th><th>Tipo GPT</th><th>Auditoría</th></tr>
     </thead>
     <tbody>
       ${partitionRowsHtml}
       <tr>
-        <td><strong>Reserva OP</strong></td>
+        <td><strong>Reserva OP Final</strong></td>
         <td>Sin particionar</td>
         <td>${formatNumber(Math.round((Number(calc.usableSectors) * calc.lbaSize) / (1024 * 1024)))} MiB</td>
         <td>${calc.opReservedGiB.toFixed(2)} GiB</td>
         <td>${formatNumber(calc.usableSectors)}</td>
         <td>${formatNumber((BigInt(calc.totalSectors) - 1n).toString())}</td>
         <td>FTL OP</td>
+        <td>OK</td>
       </tr>
     </tbody>
   </table>
 
-  <h2>3. Parámetros de Capas Intermedias y Filesystem</h2>
+  <h2>4. Capas Intermedias y Sistema de Archivos (${escapeHtml(config.filesystem.toUpperCase())})</h2>
   <ul>
     <li><strong>LUKS2:</strong> <code>--align-payload=${calc.layers.luksPayloadAlignSectors512}</code> (sectores de 512 B)</li>
-    <li><strong>LVM:</strong> <code>pvcreate --dataalignment ${calc.layers.lvmDataAlignmentKiB}k</code></li>
+    <li><strong>LVM:</strong> <code>pvcreate --dataalignment ${calc.layers.lvmDataAlignmentKiB}k</code> · PE <code>${calc.layers.lvmPhysicalExtentMiB} MiB</code></li>
     <li><strong>Ext4:</strong> <code>-b ${calc.layers.ext4BlockSize} -E stride=${calc.layers.ext4Stride},stripe_width=${calc.layers.ext4StripeWidth}</code></li>
     <li><strong>XFS:</strong> <code>-b size=4096 -s size=${calc.layers.xfsSectorSize} -d su=${calc.layers.xfsSuBytes},sw=${calc.layers.xfsSw}</code></li>
     <li><strong>ZFS:</strong> <code>ashift=${calc.layers.zfsAshift}</code> — ${escapeHtml(calc.layers.zfsAshiftReason)}</li>
   </ul>
 
-  <h2>4. Script Bash Reproducible</h2>
+  <h2>5. Matriz de Benchmarks Analíticos (4Kn vs 512e)</h2>
+  <table>
+    <thead><tr><th>Perfil (fio / iozone)</th><th>IOPS (4Kn / 512e)</th><th>Throughput</th><th>Latencia p99</th><th>WAF</th></tr></thead>
+    <tbody>${benchmarkRowsHtml}</tbody>
+  </table>
+
+  <h2>6. Reglas udev, sysctl NVMe y /etc/fstab</h2>
+  <pre>${escapeHtml(kernelBundle.udevFileContent)}\n\n${escapeHtml(kernelBundle.sysctlFileContent)}\n\n# /etc/fstab recomendado (sin discard continuo):\n${escapeHtml(calc.fstabLines.join('\n'))}</pre>
+
+  <h2>7. Script Bash Reproducible y Verificación Post-Despliegue</h2>
   <pre>${escapeHtml(calc.bashScript)}</pre>
 
-  <h2>5. Fuentes Consultadas</h2>
+  <h2>8. Fuentes Consultadas</h2>
   ${sourcesHtml}
 </body>
 </html>`;
