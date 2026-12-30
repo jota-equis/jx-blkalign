@@ -1,4 +1,11 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
+import {
+  getToken,
+  initializeAppCheck,
+  ReCaptchaEnterpriseProvider,
+  ReCaptchaV3Provider,
+  type AppCheck,
+} from 'firebase/app-check';
 import { getAuth, type User } from 'firebase/auth';
 import {
   collection,
@@ -28,6 +35,73 @@ export const firebaseApp =
 export const db = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
 
 export const auth = getAuth(firebaseApp);
+
+const recaptchaSiteKey = (
+  (import.meta.env?.VITE_RECAPTCHA_SITE_KEY as string | undefined) ||
+  (firebaseConfig as { recaptchaSiteKey?: string }).recaptchaSiteKey ||
+  ''
+).trim();
+
+const recaptchaProviderMode = (
+  (import.meta.env?.VITE_RECAPTCHA_PROVIDER as string | undefined) || 'v3'
+)
+  .trim()
+  .toLowerCase();
+
+let appCheckInstance: AppCheck | null = null;
+if (typeof window !== 'undefined' && recaptchaSiteKey) {
+  try {
+    const provider =
+      recaptchaProviderMode === 'enterprise'
+        ? new ReCaptchaEnterpriseProvider(recaptchaSiteKey)
+        : new ReCaptchaV3Provider(recaptchaSiteKey);
+    appCheckInstance = initializeAppCheck(firebaseApp, {
+      provider,
+      isTokenAutoRefreshEnabled: true,
+    });
+  } catch (error) {
+    console.warn('No se pudo inicializar Firebase App Check (modo offline o clave inválida):', error);
+    appCheckInstance = null;
+  }
+}
+
+export const appCheck: AppCheck | null = appCheckInstance;
+
+export async function getAppCheckToken(forceRefresh = false): Promise<string | null> {
+  if (!appCheckInstance) return null;
+  try {
+    const result = await getToken(appCheckInstance, forceRefresh);
+    return result?.token || null;
+  } catch (error) {
+    console.warn('No se pudo obtener el token de Firebase App Check:', error);
+    return null;
+  }
+}
+
+export async function getApiAuthHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'NVMeOptimizer',
+  };
+
+  const appCheckToken = await getAppCheckToken(false);
+  if (appCheckToken) {
+    headers['X-Firebase-AppCheck'] = appCheckToken;
+  }
+
+  if (auth.currentUser) {
+    try {
+      const idToken = await auth.currentUser.getIdToken();
+      if (idToken) {
+        headers.Authorization = `Bearer ${idToken}`;
+      }
+    } catch (error) {
+      console.warn('No se pudo obtener el ID token de Firebase Auth:', error);
+    }
+  }
+
+  return headers;
+}
 
 // Startup connection validation required by Firebase integration guidelines
 async function testConnection() {

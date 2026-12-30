@@ -18,6 +18,7 @@ import {
 import {
   deleteCloudOptimization,
   findSsdInSharedCatalogByModel,
+  getApiAuthHeaders,
   incrementCatalogAnalysisCount,
   loadSharedSsdCatalog,
   saveOptimizationToCloud,
@@ -437,12 +438,10 @@ export default function App() {
         }
       }
 
+      const headers = await getApiAuthHeaders();
       const res = await fetch('/api/ssd-lookup', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'NVMeOptimizer',
-        },
+        headers,
         body: JSON.stringify({
           modelQuery: query,
           nominalCapacityGB: capacityHint,

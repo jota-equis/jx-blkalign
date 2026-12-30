@@ -7,6 +7,7 @@ import type {
 } from '../types/nvme';
 import {
   clearCloudChatMessages,
+  getApiAuthHeaders,
   loadCloudChatMessages,
   saveChatMessageToCloud,
 } from '../lib/firebaseClient';
@@ -131,12 +132,10 @@ export function useArchitectChat(
       }
 
       try {
+        const headers = await getApiAuthHeaders();
         const res = await fetch('/api/chat', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'NVMeOptimizer',
-          },
+          headers,
           body: JSON.stringify({
             messages: nextHistory.map(({ role, text }) => ({ role, text })),
             contextSummary: buildContextSummary(),

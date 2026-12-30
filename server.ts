@@ -13,11 +13,42 @@ import type {
   TechnicalWarning,
 } from './src/types/nvme.ts';
 import { clampFiniteInt, sanitizeHttpUrl, stripControlChars } from './src/lib/sanitize.ts';
+import {
+  buildAllowedOrigins,
+  CHAT_SYSTEM_INSTRUCTION,
+  createAppCheckMiddleware,
+  createDefaultAppCheckVerifier,
+  createDefaultIdTokenVerifier,
+  createGeminiRateLimitMiddleware,
+  createOriginCheckMiddleware,
+  createPreAuthIpRateLimitMiddleware,
+  InMemoryRateLimiter,
+  loadFirebaseAppletConfig,
+  loadRateLimitConfig,
+  sanitizeChatPayload,
+  type AppCheckVerifier,
+  type IdTokenVerifier,
+  type RateLimitConfig,
+} from './src/lib/serverSecurity.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = 3000;
+const PORT = clampFiniteInt(process.env.PORT, 1, 65535, 3000);
+const HOST =
+  (process.env.HOST || '').trim() ||
+  (process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
+
+export interface CreateAppOptions {
+  port?: number;
+  isProduction?: boolean;
+  allowedOrigins?: Set<string>;
+  verifyAppCheckToken?: AppCheckVerifier;
+  verifyIdToken?: IdTokenVerifier;
+  rateLimiter?: InMemoryRateLimiter;
+  rateLimitConfig?: RateLimitConfig;
+  getGeminiClient?: () => GoogleGenAI;
+}
 
 // =============================================================================
 // Strict Singleton: Gemini Client (one shared instance per active API key)
@@ -25,7 +56,7 @@ const PORT = 3000;
 let cachedGeminiClient: GoogleGenAI | null = null;
 let cachedGeminiKey = '';
 
-function getGeminiClient(): GoogleGenAI {
+function defaultGetGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim() ?? '';
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY no está configurada en el entorno del servidor.');
@@ -43,42 +74,6 @@ function getGeminiClient(): GoogleGenAI {
   }
   return cachedGeminiClient;
 }
-
-// =============================================================================
-// Strict Singleton: Sliding-Window Rate Limiter (KISS / Menor Potencia)
-// =============================================================================
-class SlidingWindowRateLimiter {
-  private readonly buckets = new Map<string, number[]>();
-
-  isAllowed(key: string, maxRequests: number, windowMs: number): { allowed: boolean; retryAfterSec: number } {
-    const now = Date.now();
-    const cutoff = now - windowMs;
-    const timestamps = (this.buckets.get(key) ?? []).filter((t) => t > cutoff);
-
-    if (timestamps.length >= maxRequests) {
-      const oldest = timestamps[0] ?? now;
-      const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
-      this.buckets.set(key, timestamps);
-      return { allowed: false, retryAfterSec };
-    }
-
-    timestamps.push(now);
-    this.buckets.set(key, timestamps);
-
-    // Opportunistic cleanup to keep memory bounded
-    if (this.buckets.size > 500) {
-      for (const [bucketKey, vals] of this.buckets) {
-        if (vals.length === 0 || vals[vals.length - 1] <= cutoff) {
-          this.buckets.delete(bucketKey);
-        }
-      }
-    }
-
-    return { allowed: true, retryAfterSec: 0 };
-  }
-}
-
-const rateLimiter = new SlidingWindowRateLimiter();
 
 // =============================================================================
 // Security & Compression Middleware (Zero External Dependencies)
@@ -105,62 +100,6 @@ function securityHeadersMiddleware(req: Request, res: Response, next: NextFuncti
   }
 
   next();
-}
-
-function sameOriginAndCsrfGuard(req: Request, res: Response, next: NextFunction): void {
-  const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '')
-    .split(',')[0]
-    .trim()
-    .toLowerCase();
-  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
-
-  if (originHeader) {
-    try {
-      const originHost = new URL(originHeader).host.toLowerCase();
-      if (hostHeader && originHost !== hostHeader) {
-        res.status(403).json({ error: 'Solicitud bloqueada por política CORS same-origin.' });
-        return;
-      }
-      res.setHeader('Access-Control-Allow-Origin', originHeader);
-      res.setHeader('Vary', 'Origin');
-    } catch {
-      res.status(403).json({ error: 'Cabecera Origin inválida.' });
-      return;
-    }
-  }
-
-  if (req.method === 'OPTIONS') {
-    res.setHeader('Access-Control-Allow-Methods', 'POST, GET, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Requested-With');
-    res.status(204).end();
-    return;
-  }
-
-  if (req.method !== 'GET' && req.method !== 'HEAD') {
-    const secFetchSite = String(req.headers['sec-fetch-site'] ?? '').toLowerCase();
-    const xRequestedWith = String(req.headers['x-requested-with'] ?? '').trim();
-    if (secFetchSite === 'cross-site' && !xRequestedWith) {
-      res.status(403).json({ error: 'Solicitud bloqueada por protección anti-CSRF.' });
-      return;
-    }
-  }
-
-  next();
-}
-
-function createRateLimitMiddleware(scope: string, maxRequests: number, windowMs: number) {
-  return (req: Request, res: Response, next: NextFunction): void => {
-    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-    const check = rateLimiter.isAllowed(`${scope}:${clientIp}`, maxRequests, windowMs);
-    if (!check.allowed) {
-      res.setHeader('Retry-After', String(check.retryAfterSec));
-      res.status(429).json({
-        error: `Demasiadas solicitudes consecutivas. Reintenta en ${check.retryAfterSec}s.`,
-      });
-      return;
-    }
-    next();
-  };
 }
 
 function sendCompressedJson(req: Request, res: Response, payload: unknown, statusCode = 200): void {
@@ -369,20 +308,70 @@ function buildDerivedWarnings(profile: Omit<SsdHardwareProfile, 'warnings'>): Te
   return warnings;
 }
 
-// =============================================================================
-// Express Application Setup
-// =============================================================================
-const app = express();
-app.set('trust proxy', 1);
-app.disable('x-powered-by');
-app.use(securityHeadersMiddleware);
-app.use(express.json({ limit: '512kb' }));
-app.use('/api', sameOriginAndCsrfGuard);
+export function createApp(options: CreateAppOptions = {}): express.Express {
+  const app = express();
+  const isProduction = options.isProduction ?? process.env.NODE_ENV === 'production';
+  const port = options.port ?? PORT;
 
-// =============================================================================
-// Controller 1: Web Grounded SSD Specification Lookup (Interactions API)
-// =============================================================================
-app.post('/api/ssd-lookup', createRateLimitMiddleware('ssd-lookup', 20, 60_000), async (req, res) => {
+  if (process.env.TRUST_PROXY !== undefined) {
+    const rawTrust = process.env.TRUST_PROXY.trim().toLowerCase();
+    if (rawTrust === 'true') {
+      app.set('trust proxy', 1);
+    } else if (rawTrust === 'false' || rawTrust === '0') {
+      app.set('trust proxy', false);
+    } else {
+      const hops = Number(rawTrust);
+      app.set('trust proxy', Number.isFinite(hops) && hops > 0 ? Math.round(hops) : 1);
+    }
+  } else if (isProduction || process.env.K_SERVICE) {
+    app.set('trust proxy', 1);
+  }
+
+  app.disable('x-powered-by');
+  app.use(securityHeadersMiddleware);
+  app.use(express.json({ limit: '512kb' }));
+
+  const firebaseConfig = loadFirebaseAppletConfig(__dirname);
+  const allowedOrigins =
+    options.allowedOrigins ??
+    buildAllowedOrigins({
+      allowedOriginsEnv: process.env.ALLOWED_ORIGINS,
+      appUrlEnv: process.env.APP_URL,
+      firebaseConfig,
+      port,
+      isProduction,
+    });
+
+  const rateLimiter = options.rateLimiter ?? new InMemoryRateLimiter();
+  const rateLimitConfig = options.rateLimitConfig ?? loadRateLimitConfig(process.env);
+  const verifyAppCheckToken =
+    options.verifyAppCheckToken ?? createDefaultAppCheckVerifier(firebaseConfig.projectId);
+  const verifyIdToken =
+    options.verifyIdToken ?? createDefaultIdTokenVerifier(firebaseConfig.projectId);
+  const getGeminiClient = options.getGeminiClient ?? defaultGetGeminiClient;
+
+  const originCheck = createOriginCheckMiddleware(allowedOrigins);
+  const preAuthIpThrottle = createPreAuthIpRateLimitMiddleware(
+    rateLimiter,
+    rateLimitConfig.preAuthPerMin
+  );
+  const requireAppCheck = createAppCheckMiddleware({
+    verifyAppCheckToken,
+    verifyIdToken,
+  });
+  const lookupRateLimit = createGeminiRateLimitMiddleware(
+    'ssd-lookup',
+    rateLimiter,
+    rateLimitConfig
+  );
+  const chatRateLimit = createGeminiRateLimitMiddleware('chat', rateLimiter, rateLimitConfig);
+
+  app.use('/api', originCheck);
+
+  // =============================================================================
+  // Controller 1: Web Grounded SSD Specification Lookup (Interactions API)
+  // =============================================================================
+  app.post('/api/ssd-lookup', preAuthIpThrottle, requireAppCheck, lookupRateLimit, async (req, res) => {
   try {
     const modelQuery = stripControlChars(req.body?.modelQuery, 160);
     const rawCap = req.body?.nominalCapacityGB;
@@ -704,81 +693,42 @@ Busca primero en techpowerup.com/ssd-specs, en el datasheet oficial del fabrican
   }
 });
 
-// =============================================================================
-// Controller 2: Multi-Turn Linux Storage Architect Chat (Interactions API)
-// =============================================================================
-app.post('/api/chat', createRateLimitMiddleware('chat', 30, 60_000), async (req, res) => {
-  try {
-    const messages = Array.isArray(req.body?.messages) ? req.body.messages.slice(-40) : [];
-    const contextSummary = stripControlChars(req.body?.contextSummary, 3600);
-    const fastMode = Boolean(req.body?.fastMode);
+  // =============================================================================
+  // Controller 2: Multi-Turn Linux Storage Architect Chat (Interactions API)
+  // =============================================================================
+  app.post('/api/chat', preAuthIpThrottle, requireAppCheck, chatRateLimit, async (req, res) => {
+    try {
+      const fastMode = Boolean(req.body?.fastMode);
+      const sanitized = sanitizeChatPayload(req.body?.messages, req.body?.contextSummary);
 
-    if (messages.length === 0) {
-      sendCompressedJson(
-        req,
-        res,
-        { error: 'Se requiere al menos un mensaje en la conversación.' },
-        400
+      if (!sanitized.ok) {
+        sendCompressedJson(req, res, { error: sanitized.error }, 400);
+        return;
+      }
+
+      const ai = getGeminiClient();
+      const modelName = fastMode ? 'gemini-3.5-flash-lite' : 'gemini-helium';
+
+      const interactionInput = sanitized.contents.map((turn) =>
+        turn.role === 'user'
+          ? {
+              type: 'user_input' as const,
+              content: [{ type: 'text' as const, text: turn.parts[0].text }],
+            }
+          : {
+              type: 'model_output' as const,
+              content: [{ type: 'text' as const, text: turn.parts[0].text }],
+            }
       );
-      return;
-    }
 
-    const sanitizedTurns: Array<{ role: 'user' | 'model'; text: string }> = (messages as unknown[])
-      .slice(-24)
-      .filter(
-        (m: unknown): m is { role: 'user' | 'model'; text: string } =>
-          Boolean(m) &&
-          typeof m === 'object' &&
-          ((m as { role?: unknown }).role === 'user' || (m as { role?: unknown }).role === 'model') &&
-          typeof (m as { text?: unknown }).text === 'string' &&
-          (m as { text: string }).text.trim().length > 0
-      )
-      .map((m: { role: 'user' | 'model'; text: string }) => ({
-        role: m.role,
-        text: m.text
-          .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
-          .trim()
-          .slice(0, 4000),
-      }))
-      .filter((m: { role: 'user' | 'model'; text: string }) => m.text.length > 0);
-
-    if (sanitizedTurns.length === 0 || sanitizedTurns[sanitizedTurns.length - 1].role !== 'user') {
-      sendCompressedJson(req, res, { error: 'El último mensaje debe ser del usuario.' }, 400);
-      return;
-    }
-
-    const ai = getGeminiClient();
-    const modelName = fastMode ? 'gemini-3.5-flash-lite' : 'gemini-helium';
-
-    const systemInstruction = `Eres un Arquitecto Senior de Almacenamiento Linux y Especialista en Hardware NVMe/NAND dentro de la aplicación "NVMe Alignment & Geometry Optimizer".
-Tu rol:
-- Resolver dudas técnicas sobre alineación física NAND (páginas, planos, Erase Blocks / Superblocks), formatos LBA 4Kn vs 512e, Over-Provisioning estático, WAF, LUKS2, LVM, mdadm RAID, XFS, Ext4, Btrfs, F2FS, ZFS (ashift), fio e iozone.
-- Responde en el idioma en que te escriba el usuario (por defecto español), de forma directa, rigurosa, concisa y práctica, incluyendo comandos Linux exactos cuando aporten valor.
-- Nunca inventes datos no verificados como hechos confirmados; indica siempre cómo comprobarlo con nvme-cli, lsblk o sysfs.
-
-Contexto actual de la configuración abierta en la herramienta del usuario:
-${contextSummary || 'Sin perfil cargado.'}`;
-
-    const interactionInput = sanitizedTurns.map((turn) =>
-      turn.role === 'user'
-        ? {
-            type: 'user_input' as const,
-            content: [{ type: 'text' as const, text: turn.text }],
-          }
-        : {
-            type: 'model_output' as const,
-            content: [{ type: 'text' as const, text: turn.text }],
-          }
-    );
-
-    const interaction = await withExponentialBackoff(() =>
-      ai.interactions.create({
-        model: modelName,
-        input: interactionInput,
-        system_instruction: systemInstruction,
-        store: false,
-      })
-    );
+      const interaction = await withExponentialBackoff(() =>
+        ai.interactions.create({
+          model: modelName,
+          input: interactionInput,
+          system_instruction: CHAT_SYSTEM_INSTRUCTION,
+          store: false,
+        })
+      );
 
     const reply = interaction.output_text?.trim();
     if (!reply) {
@@ -815,14 +765,17 @@ ${contextSummary || 'Sin perfil cargado.'}`;
       500
     );
   }
-});
+  });
+
+  return app;
+}
 
 // =============================================================================
 // Server Bootstrap (Vite Dev Middleware + Production Static Cache)
 // =============================================================================
-async function startServer() {
+export async function startServer() {
+  const app = createApp();
   const httpServer = http.createServer(app);
-
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -848,9 +801,14 @@ async function startServer() {
     });
   }
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`NVMe Alignment & Geometry Optimizer listening on http://0.0.0.0:${PORT}`);
+  return httpServer.listen(PORT, HOST, () => {
+    console.log(`NVMe Alignment & Geometry Optimizer listening on http://${HOST}:${PORT}`);
   });
 }
 
-startServer();
+const isMainModule =
+  typeof process.argv[1] === 'string' && path.resolve(process.argv[1]) === __filename;
+
+if (isMainModule) {
+  void startServer();
+}
