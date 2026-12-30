@@ -1114,34 +1114,96 @@ function buildBashScript(
     lines.push('# Para ZFS, programa `zpool trim <pool>` semanalmente vía cron o systemd timer.');
   }
 
-  // Optional Section: xTune /etc/sysctl.d/ + /etc/udev/rules.d/
-  if (tuning.includeXtuneInScript) {
-    const xtune = buildXtuneBundle(tuning.xtuneProfile, config, profile);
-    lines.push('');
-    lines.push('# ------------------------------------------------------------------------------');
-    lines.push('# 6. xTune — Ajustes de kernel (/etc/sysctl.d/) y colas NVMe (udev)');
-    lines.push('# ------------------------------------------------------------------------------');
-    lines.push('if [[ "$DRY_RUN" -eq 0 ]]; then');
-    lines.push('  cat <<\'EOF\' > /etc/sysctl.d/99-nvme-xtune.conf');
-    lines.push(xtune.sysctlFileContent);
-    lines.push('EOF');
-    lines.push('  cat <<\'EOF\' > /etc/udev/rules.d/60-nvme-xtune.rules');
-    lines.push(xtune.udevFileContent);
-    lines.push('EOF');
-    lines.push('else');
-    lines.push('  echo "+ [dry-run] Escribiría /etc/sysctl.d/99-nvme-xtune.conf y /etc/udev/rules.d/60-nvme-xtune.rules"');
-    lines.push('fi');
-    lines.push('run sysctl --system');
-    lines.push('run udevadm control --reload-rules');
-    lines.push('run udevadm trigger --subsystem-match=block');
-  }
+  // Section 6: Persistent udev rules & sysctl NVMe kernel tuning (always generated for production readiness)
+  const xtune = buildXtuneBundle(tuning.xtuneProfile, config, profile);
+  lines.push('');
+  lines.push('# ------------------------------------------------------------------------------');
+  lines.push('# 6. Reglas udev (/etc/udev/rules.d/) y parámetros sysctl NVMe (/etc/sysctl.d/)');
+  lines.push('# ------------------------------------------------------------------------------');
+  lines.push('if [[ "$DRY_RUN" -eq 0 ]]; then');
+  lines.push('  cat <<\'EOF\' > /etc/sysctl.d/99-nvme-xtune.conf');
+  lines.push(xtune.sysctlFileContent);
+  lines.push('EOF');
+  lines.push('  cat <<\'EOF\' > /etc/udev/rules.d/60-nvme-xtune.rules');
+  lines.push(xtune.udevFileContent);
+  lines.push('EOF');
+  lines.push('else');
+  lines.push('  echo "+ [dry-run] Escribiría /etc/sysctl.d/99-nvme-xtune.conf y /etc/udev/rules.d/60-nvme-xtune.rules"');
+  lines.push('fi');
+  lines.push('run sysctl --system');
+  lines.push('run udevadm control --reload-rules');
+  lines.push('run udevadm trigger --subsystem-match=block');
 
-  lines.push('echo "Aprovisionamiento NVMe completado."');
+  // Section 7: Automated Post-Deployment Verification Suite
+  lines.push('');
+  lines.push(buildPostDeployVerificationScript(config, profile, layers));
+  lines.push('echo "Aprovisionamiento NVMe y verificación post-despliegue completados."');
 
   return {
     bashScript: lines.join('\n'),
     fstabLines,
   };
+}
+
+export function buildNvmeKernelTuningBundle(
+  config: OptimizerConfig,
+  profile: SsdHardwareProfile
+) {
+  const tuning = resolveTuningConfig(config);
+  return buildXtuneBundle(tuning.xtuneProfile, config, profile);
+}
+
+export function buildPostDeployVerificationScript(
+  config: OptimizerConfig,
+  profile: SsdHardwareProfile,
+  layers: LayerParameters
+): string {
+  const dev = sanitizeLinuxDevicePath(config.devicePath);
+  const devBase = dev.replace(/^\/dev\//, '');
+  const masterASectors = layers.masterAlignmentSectors;
+  const targetLba = config.lbaSize;
+
+  return [
+    '# ------------------------------------------------------------------------------',
+    '# 7. Verificación post-despliegue (alineación A, scheduler NVMe, fstrim y SMART)',
+    '# ------------------------------------------------------------------------------',
+    'verify_post_deploy() {',
+    '  echo ""',
+    '  echo "=== AUDITORÍA POST-DESPLIEGUE NVMe ==="',
+    '  lsblk -b -o NAME,TYPE,START,SIZE,LOG-SEC,PHY-SEC,OPT-IO,ALIGNMENT,MOUNTPOINT "$DEV" || true',
+    '',
+    '  # 7.1 Verificar sector lógico activo',
+    '  ACTIVE_LBA=$(blockdev --getss "$DEV" 2>/dev/null || echo "0")',
+    `  if [[ "$ACTIVE_LBA" -eq ${targetLba} ]]; then`,
+    `    echo "[OK] Sector lógico activo coincide con objetivo (${targetLba} B)"`,
+    '  else',
+    `    echo "[AVISO] Sector lógico activo ($ACTIVE_LBA B) difiere del objetivo (${targetLba} B)"`,
+    '  fi',
+    '',
+    `  # 7.2 Verificar que todas las particiones arrancan en múltiplo exacto de A=${layers.masterAlignmentMiB} MiB (${masterASectors} sect.)`,
+    `  lsblk -nr -o NAME,TYPE,START "$DEV" | awk -v align="${masterASectors}" '`,
+    '    $2 == "part" {',
+    '      rem = $3 % align;',
+    '      if (rem == 0) printf "[OK]   /dev/%s inicio=%s (múltiplo exacto de %s sectores)\\n", $1, $3, align;',
+    '      else printf "[FAIL] /dev/%s inicio=%s DESALINEADA (resto=%s sectores)\\n", $1, $3, rem;',
+    '    }',
+    "  '",
+    '',
+    '  # 7.3 Verificar scheduler de cola NVMe (debe ser none en blk-mq)',
+    `  SCHED_FILE="/sys/block/${devBase}/queue/scheduler"`,
+    '  if [[ -r "$SCHED_FILE" ]]; then',
+    '    echo "[INFO] I/O Scheduler NVMe: $(cat "$SCHED_FILE")"',
+    '  fi',
+    '',
+    '  # 7.4 Verificar temporizador fstrim y errores SMART iniciales',
+    '  systemctl is-active --quiet fstrim.timer && echo "[OK] fstrim.timer activo" || echo "[AVISO] fstrim.timer inactivo"',
+    '  if command -v nvme >/dev/null 2>&1; then',
+    '    nvme smart-log "$DEV" | grep -E "temperature|available_spare|percentage_used|media_errors" || true',
+    '  fi',
+    `  echo "=== Fin auditoría (${sanitizeShellComment(profile.modelName, 60)}) ==="`,
+    '}',
+    'if [[ "$DRY_RUN" -eq 0 ]]; then verify_post_deploy; else echo "+ [dry-run] Ejecutaría verify_post_deploy sobre $DEV"; fi',
+  ].join('\n');
 }
 
 function getMountOptions(fs: OptimizerConfig['filesystem'], layers: LayerParameters): string {

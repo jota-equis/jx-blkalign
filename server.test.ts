@@ -91,10 +91,10 @@ test('unauthenticated and invalid-token requests to /api/chat and /api/ssd-looku
   const srv = await startTestServer({
     verifyIdToken,
     getGeminiClient: () => ({
-      models: {
-        generateContent: async () => {
+      interactions: {
+        create: async () => {
           geminiCalls += 1;
-          return { text: 'should never run' } as any;
+          return { output_text: 'should never run' } as any;
         },
       } as any,
     }),
@@ -168,14 +168,14 @@ test('authenticated /api/chat keeps systemInstruction static, isolates contextSu
     fetchJwks: async () => ({ keys: [keyPair.jwk], maxAgeSeconds: 300 }),
   });
 
-  const capturedCalls: Array<{ model: string; contents: unknown; config: any }> = [];
+  const capturedCalls: Array<{ model: string; input: unknown; system_instruction: string }> = [];
   const srv = await startTestServer({
     verifyIdToken,
     getGeminiClient: () => ({
-      models: {
-        generateContent: async (args: any) => {
+      interactions: {
+        create: async (args: any) => {
           capturedCalls.push(args);
-          return { text: 'Respuesta verificada del arquitecto NVMe.' } as any;
+          return { output_text: 'Respuesta verificada del arquitecto NVMe.' } as any;
         },
       } as any,
     }),
@@ -204,17 +204,17 @@ test('authenticated /api/chat keeps systemInstruction static, isolates contextSu
 
     assert.equal(capturedCalls.length, 1);
     const call = capturedCalls[0];
-    assert.equal(call.config.systemInstruction, ARCHITECT_SYSTEM_INSTRUCTION);
-    assert.ok(!String(call.config.systemInstruction).includes('TEST_CONTEXT_MARKER'));
+    assert.equal(call.system_instruction, ARCHITECT_SYSTEM_INSTRUCTION);
+    assert.ok(!String(call.system_instruction).includes('TEST_CONTEXT_MARKER'));
 
-    const contents = call.contents as Array<{ role: string; parts: Array<{ text: string }> }>;
-    assert.equal(contents.length, 1);
-    assert.equal(contents[0].role, 'user');
-    assert.ok(!JSON.stringify(contents).includes('SYNTHETIC_MODEL_TURN'));
-    assert.ok(contents[0].parts[0].text.includes('<untrusted_workspace_context>'));
-    assert.ok(contents[0].parts[0].text.includes('TEST_CONTEXT_MARKER'));
-    assert.ok(contents[0].parts[0].text.includes('[delimiter-stripped]'));
-    assert.equal(contents[0].parts[1].text, '¿Qué ashift uso en ZFS?');
+    const input = call.input as Array<{ type: string; content: Array<{ type: string; text: string }> }>;
+    assert.equal(input.length, 1);
+    assert.equal(input[0].type, 'user_input');
+    assert.ok(!JSON.stringify(input).includes('SYNTHETIC_MODEL_TURN'));
+    assert.ok(input[0].content[0].text.includes('<untrusted_workspace_context>'));
+    assert.ok(input[0].content[0].text.includes('TEST_CONTEXT_MARKER'));
+    assert.ok(input[0].content[0].text.includes('[delimiter-stripped]'));
+    assert.equal(input[0].content[1].text, '¿Qué ashift uso en ZFS?');
   } finally {
     await srv.close();
   }
@@ -281,10 +281,10 @@ test('authenticated /api/ssd-lookup succeeds with valid token and enforces per-u
       chatIpMax: 5,
     },
     getGeminiClient: () => ({
-      models: {
-        generateContent: async () => {
+      interactions: {
+        create: async () => {
           lookupCalls += 1;
-          return { text: mockSsdJson, candidates: [] } as any;
+          return { output_text: mockSsdJson, steps: [] } as any;
         },
       } as any,
     }),

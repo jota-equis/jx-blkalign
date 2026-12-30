@@ -70,7 +70,7 @@ function HoverLegendPopover({
         onFocus={() => setOpen(true)}
         onBlur={() => setOpen(false)}
         aria-label={`Ver leyenda técnica de ${title}`}
-        className="p-1 rounded text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 cursor-help"
+        className="p-1 rounded text-slate-400 hover:text-[#0057FF] dark:hover:text-blue-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 cursor-help"
       >
         <HelpCircle className="w-3.5 h-3.5" />
       </button>
@@ -133,7 +133,7 @@ function SysctlHoverHint({ detail, range }: { detail: string; range: string }) {
         onFocus={() => setOpen(true)}
         onBlur={() => setOpen(false)}
         aria-label="Ver detalles del parámetro sysctl"
-        className="p-0.5 rounded text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 cursor-help"
+        className="p-0.5 rounded text-slate-400 hover:text-[#0057FF] dark:hover:text-blue-400 cursor-help"
       >
         <HelpCircle className="w-3.5 h-3.5" />
       </button>
@@ -347,7 +347,7 @@ export function FilesystemTuningStudio({
             type="checkbox"
             checked={checked}
             onChange={() => toggleParam(param)}
-            className="mt-0.5 rounded border-slate-300 dark:border-slate-600 text-blue-600 focus:ring-blue-600 cursor-pointer shrink-0"
+            className="mt-0.5 rounded border-slate-300 dark:border-slate-600 text-[#0057FF] focus:ring-[#0057FF] cursor-pointer shrink-0"
           />
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5">
@@ -357,7 +357,7 @@ export function FilesystemTuningStudio({
               >
                 {param.title}
               </label>
-              <code className="text-[11px] font-mono text-blue-700 dark:text-blue-400">
+              <code className="text-[11px] font-mono text-[#0057FF] dark:text-blue-400">
                 {param.flagLabel}
               </code>
               <HoverLegendPopover
@@ -390,7 +390,7 @@ export function FilesystemTuningStudio({
                 step={param.step ?? 1}
                 value={value}
                 onChange={(e) => setParamVal(param, e.target.value)}
-                className={`w-24 rounded border px-2 py-1 text-xs font-mono tabular-nums text-right bg-white dark:bg-[#090D16] text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-1 focus:ring-blue-600 ${
+                className={`w-24 rounded border px-2 py-1 text-xs font-mono tabular-nums text-right bg-white dark:bg-[#101720] text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-1 focus:ring-[#0057FF] ${
                   outOfRange
                     ? 'border-rose-500 dark:border-rose-500'
                     : 'border-slate-300 dark:border-slate-700'
@@ -409,7 +409,7 @@ export function FilesystemTuningStudio({
               aria-label={`Valor para ${param.title}`}
               value={value}
               onChange={(e) => setParamVal(param, e.target.value)}
-              className="max-w-[230px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#090D16] px-2 py-1 text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-1 focus:ring-blue-600"
+              className="max-w-[230px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#101720] px-2 py-1 text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-1 focus:ring-[#0057FF]"
             >
               {param.options.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -435,10 +435,10 @@ export function FilesystemTuningStudio({
   return (
     <section
       id="filesystem-studio"
-      className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-lg overflow-visible"
+      className="bg-white dark:bg-[#0B1215] border border-[#E2DFD7] dark:border-slate-800 rounded-lg overflow-visible"
     >
       {/* Header + 3 Segmented Interactive Tabs */}
-      <div className="p-5 border-b border-slate-200 dark:border-slate-800 space-y-4">
+      <div className="p-5 border-b border-[#E2DFD7] dark:border-slate-800 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
             <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -449,13 +449,13 @@ export function FilesystemTuningStudio({
             </h2>
           </div>
 
-          <div className="flex items-center gap-1 p-1 rounded-md bg-slate-100 dark:bg-[#090D16] border border-slate-200 dark:border-slate-800">
+          <div className="flex items-center gap-1 p-1 rounded-md bg-slate-100 dark:bg-[#101720] border border-[#E2DFD7] dark:border-slate-800">
             <button
               type="button"
               onClick={() => setActiveTab('mkfs')}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 activeTab === 'mkfs'
-                  ? 'bg-white dark:bg-[#111827] text-blue-700 dark:text-blue-400 shadow-xs border border-slate-200 dark:border-slate-700'
+                  ? 'bg-white dark:bg-[#0B1215] text-[#0057FF] dark:text-blue-400 shadow-xs border border-[#E2DFD7] dark:border-slate-700'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
@@ -467,7 +467,7 @@ export function FilesystemTuningStudio({
               onClick={() => setActiveTab('sibaritas')}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 activeTab === 'sibaritas'
-                  ? 'bg-white dark:bg-[#111827] text-blue-700 dark:text-blue-400 shadow-xs border border-slate-200 dark:border-slate-700'
+                  ? 'bg-white dark:bg-[#0B1215] text-[#0057FF] dark:text-blue-400 shadow-xs border border-[#E2DFD7] dark:border-slate-700'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
@@ -479,7 +479,7 @@ export function FilesystemTuningStudio({
               onClick={() => setActiveTab('xtune')}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 activeTab === 'xtune'
-                  ? 'bg-white dark:bg-[#111827] text-blue-700 dark:text-blue-400 shadow-xs border border-slate-200 dark:border-slate-700'
+                  ? 'bg-white dark:bg-[#0B1215] text-[#0057FF] dark:text-blue-400 shadow-xs border border-[#E2DFD7] dark:border-slate-700'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
@@ -507,13 +507,13 @@ export function FilesystemTuningStudio({
 
               <div className="flex flex-wrap items-center gap-2">
                 {hasBothLvmAndLuks && (
-                  <div className="flex items-center gap-1 p-0.5 rounded-md bg-slate-100 dark:bg-[#090D16] border border-slate-200 dark:border-slate-800">
+                  <div className="flex items-center gap-1 p-0.5 rounded-md bg-slate-100 dark:bg-[#101720] border border-[#E2DFD7] dark:border-slate-800">
                     <button
                       type="button"
                       onClick={() => setStackOrder('raid-lvm-luks-fs')}
                       className={`px-2.5 py-1 rounded text-[11px] font-mono transition-colors whitespace-nowrap cursor-pointer ${
                         tuning.stackOrder === 'raid-lvm-luks-fs'
-                          ? 'bg-white dark:bg-[#111827] text-blue-700 dark:text-blue-400 font-semibold shadow-xs'
+                          ? 'bg-white dark:bg-[#0B1215] text-[#0057FF] dark:text-blue-400 font-semibold shadow-xs'
                           : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                       }`}
                     >
@@ -524,7 +524,7 @@ export function FilesystemTuningStudio({
                       onClick={() => setStackOrder('raid-luks-lvm-fs')}
                       className={`px-2.5 py-1 rounded text-[11px] font-mono transition-colors whitespace-nowrap cursor-pointer ${
                         tuning.stackOrder === 'raid-luks-lvm-fs'
-                          ? 'bg-white dark:bg-[#111827] text-blue-700 dark:text-blue-400 font-semibold shadow-xs'
+                          ? 'bg-white dark:bg-[#0B1215] text-[#0057FF] dark:text-blue-400 font-semibold shadow-xs'
                           : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                       }`}
                     >
@@ -550,7 +550,7 @@ export function FilesystemTuningStudio({
               {pipeline.steps.map((step, idx) => (
                 <div
                   key={step.id}
-                  className="relative p-3 rounded-md bg-slate-50 dark:bg-[#0B101C] border border-slate-200 dark:border-slate-800 flex flex-col justify-between gap-2"
+                  className="relative p-3 rounded-md bg-[#F8F7F4] dark:bg-[#101720] border border-[#E2DFD7] dark:border-slate-800 flex flex-col justify-between gap-2"
                 >
                   <div>
                     <div className="flex items-center justify-between gap-1 text-[11px] text-slate-500 dark:text-slate-400 font-mono">
@@ -567,7 +567,7 @@ export function FilesystemTuningStudio({
                     </div>
                   </div>
                   <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800">
-                    <div className="text-[11px] font-mono text-blue-700 dark:text-blue-400 tabular-nums">
+                    <div className="text-[11px] font-mono text-[#0057FF] dark:text-blue-400 tabular-nums">
                       {step.alignmentValue}
                     </div>
                     <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-1 leading-snug">
@@ -584,7 +584,7 @@ export function FilesystemTuningStudio({
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Parámetros `mkfs.{config.filesystem === 'zfs' ? 'zpool' : config.filesystem}` — Pasa el cursor sobre <HelpCircle className="w-3.5 h-3.5 inline -mt-0.5 text-blue-600 dark:text-blue-400" /> para ver funcionalidad, horquilla y dependencias
+                  Parámetros `mkfs.{config.filesystem === 'zfs' ? 'zpool' : config.filesystem}` — Pasa el cursor sobre <HelpCircle className="w-3.5 h-3.5 inline -mt-0.5 text-[#0057FF] dark:text-blue-400" /> para ver funcionalidad, horquilla y dependencias
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                   Los parámetros recomendados vienen activos por defecto; marca o ajusta cualquier opción adicional para inyectarla en el comando final y el script Bash.
@@ -601,8 +601,8 @@ export function FilesystemTuningStudio({
             </div>
 
             {/* Recommended (default ON) */}
-            <div className="rounded-md border border-slate-200 dark:border-slate-800">
-              <div className="px-3 py-2 bg-slate-50 dark:bg-[#0B101C] border-b border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">
+            <div className="rounded-md border border-[#E2DFD7] dark:border-slate-800">
+              <div className="px-3 py-2 bg-[#F8F7F4] dark:bg-[#101720] border-b border-[#E2DFD7] dark:border-slate-800 flex items-center justify-between text-xs">
                 <span className="font-semibold text-slate-900 dark:text-slate-100">
                   Parámetros óptimos recomendados ({config.filesystem.toUpperCase()})
                 </span>
@@ -616,8 +616,8 @@ export function FilesystemTuningStudio({
             </div>
 
             {/* Optional (default OFF) */}
-            <div className="rounded-md border border-slate-200 dark:border-slate-800">
-              <div className="px-3 py-2 bg-slate-50 dark:bg-[#0B101C] border-b border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">
+            <div className="rounded-md border border-[#E2DFD7] dark:border-slate-800">
+              <div className="px-3 py-2 bg-[#F8F7F4] dark:bg-[#101720] border-b border-[#E2DFD7] dark:border-slate-800 flex items-center justify-between text-xs">
                 <span className="font-semibold text-slate-900 dark:text-slate-100">
                   Parámetros opcionales avanzados ({config.filesystem.toUpperCase()})
                 </span>
@@ -632,8 +632,8 @@ export function FilesystemTuningStudio({
 
             {/* Active Intermediate Layer Parameters (RAID / LVM / LUKS2) */}
             {layerParams.length > 0 && (
-              <div className="rounded-md border border-slate-200 dark:border-slate-800">
-                <div className="px-3 py-2 bg-slate-50 dark:bg-[#0B101C] border-b border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">
+              <div className="rounded-md border border-[#E2DFD7] dark:border-slate-800">
+                <div className="px-3 py-2 bg-[#F8F7F4] dark:bg-[#101720] border-b border-[#E2DFD7] dark:border-slate-800 flex items-center justify-between text-xs">
                   <span className="font-semibold text-slate-900 dark:text-slate-100">
                     Parámetros de capas intermedias activas ({[
                       config.stack.raidMdadm ? 'RAID mdadm' : null,
@@ -654,7 +654,7 @@ export function FilesystemTuningStudio({
             )}
 
             {/* Live Final mkfs Command Preview */}
-            <div className="rounded-md border border-slate-800 bg-[#0B1120] text-slate-100 overflow-hidden">
+            <div className="rounded-md border border-slate-800 bg-[#020D19] text-slate-100 overflow-hidden">
               <div className="px-3.5 py-2 border-b border-slate-800 flex items-center justify-between gap-2 text-xs">
                 <span className="inline-flex items-center gap-1.5 text-slate-300 font-medium">
                   <Terminal className="w-3.5 h-3.5 text-sky-400" />
@@ -690,12 +690,12 @@ export function FilesystemTuningStudio({
       {activeTab === 'sibaritas' && (
         <div className="p-5 space-y-5">
           {/* CPU Profile Selector & Script Toggle */}
-          <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
+          <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-[#E2DFD7] dark:border-slate-800">
             <div className="space-y-1.5">
               <span className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                 Perfil de CPU del servidor (para valorar CRCs, checksums y cifrado)
               </span>
-              <div className="flex flex-wrap items-center gap-1 p-1 rounded-md bg-slate-100 dark:bg-[#090D16] border border-slate-200 dark:border-slate-800">
+              <div className="flex flex-wrap items-center gap-1 p-1 rounded-md bg-slate-100 dark:bg-[#101720] border border-[#E2DFD7] dark:border-slate-800">
                 {(
                   [
                     ['x86_modern', 'x86_64 Moderno (SSE4.2 / AES-NI / AVX2)'],
@@ -709,7 +709,7 @@ export function FilesystemTuningStudio({
                     onClick={() => updateTuning({ cpuProfile: key })}
                     className={`px-2.5 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                       tuning.cpuProfile === key
-                        ? 'bg-white dark:bg-[#111827] text-blue-700 dark:text-blue-400 shadow-xs border border-slate-200 dark:border-slate-700'
+                        ? 'bg-white dark:bg-[#0B1215] text-[#0057FF] dark:text-blue-400 shadow-xs border border-[#E2DFD7] dark:border-slate-700'
                         : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                     }`}
                   >
@@ -719,24 +719,24 @@ export function FilesystemTuningStudio({
               </div>
             </div>
 
-            <label className="inline-flex items-center gap-2 px-3 py-2 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B101C] text-xs font-medium text-slate-800 dark:text-slate-200 cursor-pointer">
+            <label className="inline-flex items-center gap-2 px-3 py-2 rounded-md border border-[#E2DFD7] dark:border-slate-800 bg-[#F8F7F4] dark:bg-[#101720] text-xs font-medium text-slate-800 dark:text-slate-200 cursor-pointer">
               <input
                 type="checkbox"
                 checked={tuning.includeSibaritasInScript}
                 onChange={(e) => updateTuning({ includeSibaritasInScript: e.target.checked })}
-                className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                className="rounded border-slate-300 text-[#0057FF] focus:ring-[#0057FF]"
               />
               <span>Incluir comandos post-ajuste en el Script Bash</span>
             </label>
           </div>
 
           {/* Sibaritas Items List */}
-          <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-md">
+          <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-[#E2DFD7] dark:border-slate-800 rounded-md">
             {sibaritasItems.map((item) => (
               <div key={item.id} className="p-4 space-y-2.5">
                 <div className="flex flex-wrap items-baseline justify-between gap-2">
                   <div>
-                    <div className="text-[11px] font-medium text-blue-700 dark:text-blue-400">
+                    <div className="text-[11px] font-medium text-[#0057FF] dark:text-blue-400">
                       {item.category}
                     </div>
                     <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
@@ -776,7 +776,7 @@ export function FilesystemTuningStudio({
                   </p>
                 )}
 
-                <pre className="p-3 rounded bg-[#0B1120] text-slate-100 text-xs font-mono overflow-x-auto whitespace-pre leading-relaxed">
+                <pre className="p-3 rounded bg-[#020D19] text-slate-100 text-xs font-mono overflow-x-auto whitespace-pre leading-relaxed">
                   <code>{item.command}</code>
                 </pre>
               </div>
@@ -789,12 +789,12 @@ export function FilesystemTuningStudio({
       {activeTab === 'xtune' && (
         <div className="p-5 space-y-6">
           {/* Profile Selector & Script Toggle */}
-          <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
+          <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-[#E2DFD7] dark:border-slate-800">
             <div className="space-y-1.5">
               <span className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                 Objetivo de afinación del kernel (`/etc/sysctl.d/99-nvme-xtune.conf` + colas `udev`)
               </span>
-              <div className="flex flex-wrap items-center gap-1 p-1 rounded-md bg-slate-100 dark:bg-[#090D16] border border-slate-200 dark:border-slate-800">
+              <div className="flex flex-wrap items-center gap-1 p-1 rounded-md bg-slate-100 dark:bg-[#101720] border border-[#E2DFD7] dark:border-slate-800">
                 {(
                   [
                     ['low_latency', 'Baja Latencia (BD / OLTP)'],
@@ -808,7 +808,7 @@ export function FilesystemTuningStudio({
                     onClick={() => updateTuning({ xtuneProfile: key })}
                     className={`px-3 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                       tuning.xtuneProfile === key
-                        ? 'bg-white dark:bg-[#111827] text-blue-700 dark:text-blue-400 shadow-xs border border-slate-200 dark:border-slate-700'
+                        ? 'bg-white dark:bg-[#0B1215] text-[#0057FF] dark:text-blue-400 shadow-xs border border-[#E2DFD7] dark:border-slate-700'
                         : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                     }`}
                   >
@@ -818,12 +818,12 @@ export function FilesystemTuningStudio({
               </div>
             </div>
 
-            <label className="inline-flex items-center gap-2 px-3 py-2 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B101C] text-xs font-medium text-slate-800 dark:text-slate-200 cursor-pointer">
+            <label className="inline-flex items-center gap-2 px-3 py-2 rounded-md border border-[#E2DFD7] dark:border-slate-800 bg-[#F8F7F4] dark:bg-[#101720] text-xs font-medium text-slate-800 dark:text-slate-200 cursor-pointer">
               <input
                 type="checkbox"
                 checked={tuning.includeXtuneInScript}
                 onChange={(e) => updateTuning({ includeXtuneInScript: e.target.checked })}
-                className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                className="rounded border-slate-300 text-[#0057FF] focus:ring-[#0057FF]"
               />
               <span>Incluir xTune en el Script Bash final</span>
             </label>
@@ -831,8 +831,8 @@ export function FilesystemTuningStudio({
 
           {/* Interactive sysctl table with hover legends */}
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
-            <div className="border border-slate-200 dark:border-slate-800 rounded-md">
-              <div className="px-3.5 py-2.5 bg-slate-50 dark:bg-[#0B101C] border-b border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">
+            <div className="border border-[#E2DFD7] dark:border-slate-800 rounded-md">
+              <div className="px-3.5 py-2.5 bg-[#F8F7F4] dark:bg-[#101720] border-b border-[#E2DFD7] dark:border-slate-800 flex items-center justify-between text-xs">
                 <span className="font-semibold text-slate-900 dark:text-slate-100">
                   Parámetros clave de `/etc/sysctl.d/99-nvme-xtune.conf`
                 </span>
@@ -855,7 +855,7 @@ export function FilesystemTuningStudio({
                         {sp.shortDesc}
                       </p>
                     </div>
-                    <code className="font-mono font-semibold tabular-nums text-blue-700 dark:text-blue-400 shrink-0">
+                    <code className="font-mono font-semibold tabular-nums text-[#0057FF] dark:text-blue-400 shrink-0">
                       = {sp.value}
                     </code>
                   </div>
@@ -865,7 +865,7 @@ export function FilesystemTuningStudio({
 
             {/* Deployable sysctl + udev file previews */}
             <div className="space-y-4">
-              <div className="rounded-md border border-slate-800 bg-[#0B1120] text-slate-100 overflow-hidden">
+              <div className="rounded-md border border-slate-800 bg-[#020D19] text-slate-100 overflow-hidden">
                 <div className="px-3.5 py-2 border-b border-slate-800 flex items-center justify-between gap-2 text-xs">
                   <span className="font-mono text-slate-300">/etc/sysctl.d/99-nvme-xtune.conf</span>
                   <div className="flex items-center gap-1.5">
@@ -892,7 +892,7 @@ export function FilesystemTuningStudio({
                 </pre>
               </div>
 
-              <div className="rounded-md border border-slate-800 bg-[#0B1120] text-slate-100 overflow-hidden">
+              <div className="rounded-md border border-slate-800 bg-[#020D19] text-slate-100 overflow-hidden">
                 <div className="px-3.5 py-2 border-b border-slate-800 flex items-center justify-between gap-2 text-xs">
                   <span className="font-mono text-slate-300">/etc/udev/rules.d/60-nvme-xtune.rules</span>
                   <button
@@ -926,7 +926,7 @@ export function FilesystemTuningStudio({
               {xtuneBundle.daemons.map((tool) => (
                 <div
                   key={tool.id}
-                  className="p-4 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-[#0B101C] flex flex-col justify-between gap-3"
+                  className="p-4 rounded-md border border-[#E2DFD7] dark:border-slate-800 bg-slate-50/60 dark:bg-[#101720] flex flex-col justify-between gap-3"
                 >
                   <div className="space-y-1.5">
                     <div className="flex items-baseline justify-between gap-2">
@@ -939,7 +939,7 @@ export function FilesystemTuningStudio({
                             ? 'text-emerald-700 dark:text-emerald-400'
                             : tool.relevance === 'Solo SATA/SAS o híbrido'
                               ? 'text-amber-700 dark:text-amber-400'
-                              : 'text-blue-700 dark:text-blue-400'
+                              : 'text-[#0057FF] dark:text-blue-400'
                         }`}
                       >
                         {tool.relevance}
@@ -961,7 +961,7 @@ export function FilesystemTuningStudio({
                       <button
                         type="button"
                         onClick={() => void copyText(`daemon-${tool.id}`, tool.snippet)}
-                        className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
+                        className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-[#0057FF] dark:hover:text-blue-400 cursor-pointer"
                       >
                         {copiedId === `daemon-${tool.id}` ? (
                           <>
@@ -976,7 +976,7 @@ export function FilesystemTuningStudio({
                         )}
                       </button>
                     </div>
-                    <pre className="p-2.5 rounded bg-[#0B1120] text-slate-200 text-[11px] font-mono overflow-x-auto whitespace-pre leading-relaxed">
+                    <pre className="p-2.5 rounded bg-[#020D19] text-slate-200 text-[11px] font-mono overflow-x-auto whitespace-pre leading-relaxed">
                       <code>{tool.snippet}</code>
                     </pre>
                   </div>

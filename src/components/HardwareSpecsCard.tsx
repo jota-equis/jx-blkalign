@@ -96,10 +96,10 @@ export function HardwareSpecsCard({
   return (
     <section
       id="hardware-specs"
-      className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden"
+      className="bg-white dark:bg-[#0B1215] border border-[#E2DFD7] dark:border-slate-800 rounded-lg overflow-hidden"
     >
       {/* Header & KPI Ribbon */}
-      <div className="p-5 border-b border-slate-200 dark:border-slate-800">
+      <div className="p-5 border-b border-[#E2DFD7] dark:border-slate-800">
         <div className="flex flex-wrap items-baseline justify-between gap-4">
           <div>
             <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -118,11 +118,11 @@ export function HardwareSpecsCard({
         </div>
 
         {/* 4-column key geometry summary strip */}
-        <div className="mt-4 pt-4 border-t border-slate-200 dark:border-slate-800 grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="mt-4 pt-4 border-t border-[#E2DFD7] dark:border-slate-800 grid grid-cols-2 lg:grid-cols-4 gap-4">
           <div>
             <div className="text-xs text-slate-500 dark:text-slate-400">Alineación Maestra (A)</div>
             <div className="mt-1 flex items-baseline gap-1.5">
-              <span className="text-2xl font-mono font-semibold tabular-nums text-blue-700 dark:text-blue-400">
+              <span className="text-2xl font-mono font-semibold tabular-nums text-[#0057FF] dark:text-blue-400">
                 {calc.layers.masterAlignmentMiB}
               </span>
               <span className="text-xs font-mono text-slate-500 dark:text-slate-400">MiB</span>
@@ -204,7 +204,7 @@ export function HardwareSpecsCard({
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="bg-slate-50 dark:bg-[#0B101C] border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400">
+                <tr className="bg-[#F8F7F4] dark:bg-[#101720] border-b border-[#E2DFD7] dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400">
                   <th className="py-2.5 px-5 w-56">Especificación</th>
                   <th className="py-2.5 px-4">Valor y detalle técnico</th>
                   <th className="py-2.5 px-5 text-right w-32">Confianza</th>
@@ -239,7 +239,7 @@ export function HardwareSpecsCard({
           </div>
 
           {/* Manual geometry fine-tuning bar */}
-          <div className="px-5 py-3 bg-slate-50/80 dark:bg-[#0B101C] border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="px-5 py-3 bg-slate-50/80 dark:bg-[#101720] border-t border-[#E2DFD7] dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
             <span className="text-slate-600 dark:text-slate-400 font-medium">
               Ajuste fino de geometría NAND (recalcula A al instante):
             </span>
@@ -253,8 +253,8 @@ export function HardwareSpecsCard({
                     onClick={() => onOverrideEraseBlock(mib)}
                     className={`px-2 py-1 rounded font-mono tabular-nums cursor-pointer transition-colors ${
                       profile.eraseBlockMiB.value === mib
-                        ? 'bg-blue-600 text-white font-medium'
-                        : 'bg-white dark:bg-[#111827] border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-slate-400'
+                        ? 'bg-[#0057FF] text-white font-medium'
+                        : 'bg-white dark:bg-[#0B1215] border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-slate-400'
                     }`}
                   >
                     {mib} MiB
@@ -270,8 +270,8 @@ export function HardwareSpecsCard({
                     onClick={() => onOverridePageSize(kib)}
                     className={`px-2 py-1 rounded font-mono tabular-nums cursor-pointer transition-colors ${
                       profile.pageSizeKiB.value === kib
-                        ? 'bg-blue-600 text-white font-medium'
-                        : 'bg-white dark:bg-[#111827] border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-slate-400'
+                        ? 'bg-[#0057FF] text-white font-medium'
+                        : 'bg-white dark:bg-[#0B1215] border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-slate-400'
                     }`}
                   >
                     {kib} KiB
@@ -282,7 +282,7 @@ export function HardwareSpecsCard({
           </div>
 
           {/* WAF Expectation, Warnings & Sources */}
-          <div className="p-5 border-t border-slate-200 dark:border-slate-800 space-y-4">
+          <div className="p-5 border-t border-[#E2DFD7] dark:border-slate-800 space-y-4">
             <div className="space-y-1">
               <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
                 WAF Esperado y Criterio de Alineación Maestra
@@ -303,7 +303,7 @@ export function HardwareSpecsCard({
                       ? 'border-rose-200 dark:border-rose-900/80 bg-rose-50/70 dark:bg-rose-950/30 text-rose-900 dark:text-rose-200'
                       : w.severity === 'warning'
                         ? 'border-amber-200 dark:border-amber-900/80 bg-amber-50/70 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200'
-                        : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B101C] text-slate-700 dark:text-slate-300';
+                        : 'border-[#E2DFD7] dark:border-slate-800 bg-[#F8F7F4] dark:bg-[#101720] text-slate-700 dark:text-slate-300';
                   const Icon =
                     w.severity === 'critical'
                       ? ShieldAlert
@@ -344,7 +344,7 @@ export function HardwareSpecsCard({
                             href={src.uri}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline"
+                            className="inline-flex items-center gap-1 text-[#0057FF] dark:text-blue-400 hover:underline"
                           >
                             <span className="max-w-xs truncate">{src.title}</span>
                             <ExternalLink className="w-3 h-3 shrink-0" />
