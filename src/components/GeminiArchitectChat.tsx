@@ -16,6 +16,9 @@ interface GeminiArchitectChatProps {
   isMaximized: boolean;
   onToggleMaximize: () => void;
   onCloseToSidebar?: () => void;
+  isAuthenticated?: boolean;
+  isSigningIn?: boolean;
+  onSignIn?: () => void;
 }
 
 const QUICK_PROMPTS = [
@@ -30,6 +33,9 @@ export function GeminiArchitectChat({
   isMaximized,
   onToggleMaximize,
   onCloseToSidebar,
+  isAuthenticated = true,
+  isSigningIn = false,
+  onSignIn,
 }: GeminiArchitectChatProps) {
   const [input, setInput] = useState('');
   const threadRef = useRef<HTMLDivElement | null>(null);
@@ -229,6 +235,22 @@ export function GeminiArchitectChat({
             </button>
           ))}
         </div>
+
+        {!isAuthenticated && (
+          <div className="p-2.5 rounded-md border border-blue-200 dark:border-blue-900/70 bg-blue-50/70 dark:bg-blue-950/30 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700 dark:text-slate-200">
+            <span>Inicia sesión con Google para consultar al Arquitecto Linux Chat.</span>
+            {onSignIn && (
+              <button
+                type="button"
+                disabled={isSigningIn}
+                onClick={onSignIn}
+                className="px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 text-white text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {isSigningIn ? 'Conectando...' : 'Iniciar sesión'}
+              </button>
+            )}
+          </div>
+        )}
 
         {chat.error && (
           <div
