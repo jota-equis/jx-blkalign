@@ -11,15 +11,17 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Check, CloudUpload, Copy, Play, Trash2 } from 'lucide-react';
+import { Check, ClipboardPaste, CloudUpload, Copy, Play, Trash2, Upload } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type { GeometryCalculationResult, OptimizerConfig, SsdHardwareProfile } from '../types/nvme';
 import {
   BENCHMARK_PRESETS,
   simulateBenchmark,
   type BenchmarkPreset,
+  type BenchmarkSimulationResult,
   type BenchmarkTool,
 } from '../lib/benchmarkEngine';
+import { computeWorkerClient } from '../lib/computeWorkerClient';
 import { formatNumber } from '../lib/geometryEngine';
 import {
   deleteCloudBenchmark,
@@ -28,12 +30,19 @@ import {
   type CloudBenchmarkRecord,
 } from '../lib/firebaseClient';
 import { copyToClipboard } from '../lib/browserUtils';
+import {
+  parseRealFioOutput,
+  SAMPLE_FIO_OUTPUT,
+  type ParsedRealFioResult,
+} from '../lib/liveAuditParser';
 
 interface BenchmarkSimulatorProps {
   config: OptimizerConfig;
   profile: SsdHardwareProfile;
   calc: GeometryCalculationResult;
   authUser: User | null;
+  realFioResult?: ParsedRealFioResult | null;
+  onRealFioChange?: (res: ParsedRealFioResult | null) => void;
 }
 
 type MetricView = 'iops' | 'throughput' | 'latency' | 'waf';
@@ -43,6 +52,8 @@ export function BenchmarkSimulator({
   profile,
   calc,
   authUser,
+  realFioResult = null,
+  onRealFioChange,
 }: BenchmarkSimulatorProps) {
   const [toolFilter, setToolFilter] = useState<'all' | BenchmarkTool>('all');
   const [selectedPresetId, setSelectedPresetId] = useState<string>(BENCHMARK_PRESETS[0].id);
@@ -50,6 +61,15 @@ export function BenchmarkSimulator({
   const [metricView, setMetricView] = useState<MetricView>('iops');
   const [isRunning, setIsRunning] = useState(false);
   const [copiedCli, setCopiedCli] = useState(false);
+  const [showFioImporter, setShowFioImporter] = useState(false);
+  const [inlineFioText, setInlineFioText] = useState('');
+  const [localFioResult, setLocalFioResult] = useState<ParsedRealFioResult | null>(null);
+
+  const activeRealFio = realFioResult ?? localFioResult;
+  const setRealFio = (parsed: ParsedRealFioResult | null) => {
+    setLocalFioResult(parsed);
+    onRealFioChange?.(parsed);
+  };
 
   // Firestore saved benchmarks
   const [savedRuns, setSavedRuns] = useState<CloudBenchmarkRecord[]>([]);
@@ -81,10 +101,26 @@ export function BenchmarkSimulator({
     [selectedPresetId]
   );
 
-  const result = useMemo(
-    () => simulateBenchmark(activePreset, config, profile, calc, alignedMode),
-    [activePreset, config, profile, calc, alignedMode]
+  const [result, setResult] = useState<BenchmarkSimulationResult>(() =>
+    simulateBenchmark(activePreset, config, profile, calc, alignedMode)
   );
+  const workerReqIdRef = useRef(0);
+
+  // Offload benchmark simulation to the background Web Worker while preventing stale overrides
+  useEffect(() => {
+    const reqId = ++workerReqIdRef.current;
+    let active = true;
+    void computeWorkerClient
+      .simulateBenchmarkAsync(activePreset, config, profile, calc, alignedMode)
+      .then((computed) => {
+        if (active && reqId === workerReqIdRef.current) {
+          setResult(computed);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [activePreset, config, profile, calc, alignedMode]);
 
   // Load saved cloud benchmark runs when authenticated
   useEffect(() => {
@@ -109,8 +145,18 @@ export function BenchmarkSimulator({
   const handleRunSimulation = () => {
     setIsRunning(true);
     setSaveFeedback(null);
+    const reqId = ++workerReqIdRef.current;
     if (runTimerRef.current !== null) window.clearTimeout(runTimerRef.current);
-    runTimerRef.current = window.setTimeout(() => setIsRunning(false), 320);
+    void computeWorkerClient
+      .simulateBenchmarkAsync(activePreset, config, profile, calc, alignedMode)
+      .then((computed) => {
+        if (reqId === workerReqIdRef.current) {
+          setResult(computed);
+        }
+      })
+      .finally(() => {
+        runTimerRef.current = window.setTimeout(() => setIsRunning(false), 220);
+      });
   };
 
   const handleCopyCli = async () => {
@@ -177,44 +223,64 @@ export function BenchmarkSimulator({
     switch (metricView) {
       case 'iops':
         return [
-          { metric: 'IOPS (k)', v4Kn: Number((result.iops4Kn / 1000).toFixed(1)), v512e: Number((result.iops512e / 1000).toFixed(1)) },
+          {
+            metric: 'IOPS (k)',
+            v4Kn: Number((result.iops4Kn / 1000).toFixed(1)),
+            v512e: Number((result.iops512e / 1000).toFixed(1)),
+            ...(activeRealFio ? { vReal: Number((activeRealFio.totalIops / 1000).toFixed(1)) } : {}),
+          },
         ];
       case 'throughput':
         return [
-          { metric: 'Ancho de banda (MB/s)', v4Kn: result.throughput4KnMBs, v512e: result.throughput512eMBs },
+          {
+            metric: 'Ancho de banda (MB/s)',
+            v4Kn: result.throughput4KnMBs,
+            v512e: result.throughput512eMBs,
+            ...(activeRealFio ? { vReal: activeRealFio.totalMBs } : {}),
+          },
         ];
       case 'latency':
         return [
-          { metric: 'Media (μs)', v4Kn: result.latency4KnUs, v512e: result.latency512eUs },
-          { metric: 'Cola p99 (μs)', v4Kn: result.p99Latency4KnUs, v512e: result.p99Latency512eUs },
+          {
+            metric: 'Media (μs)',
+            v4Kn: result.latency4KnUs,
+            v512e: result.latency512eUs,
+            ...(activeRealFio ? { vReal: activeRealFio.avgLatencyUs } : {}),
+          },
+          {
+            metric: 'Cola p99 (μs)',
+            v4Kn: result.p99Latency4KnUs,
+            v512e: result.p99Latency512eUs,
+            ...(activeRealFio ? { vReal: activeRealFio.p99LatencyUs } : {}),
+          },
         ];
       case 'waf':
         return [
           { metric: 'WAF estimado (x)', v4Kn: result.waf4Kn, v512e: result.waf512e },
         ];
     }
-  }, [metricView, result]);
+  }, [metricView, result, activeRealFio]);
 
   return (
     <section
       id="benchmarks"
-      className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden"
+      className="bg-white dark:bg-[#0B1215] border border-[#E2DFD7] dark:border-slate-800 rounded-lg overflow-hidden"
     >
       {/* Header */}
-      <div className="p-5 border-b border-slate-200 dark:border-slate-800 space-y-4">
+      <div className="p-5 border-b border-[#E2DFD7] dark:border-slate-800 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Simulación analítica de E/S · 4Kn (4096 B) vs 512e (512 B)
             </p>
-            <h2 className="text-xl font-bold text-slate-900 dark:text-slate-100 mt-0.5">
+            <h2 className="text-xl font-bold text-[#0B1215] dark:text-[#F8F7F4] mt-0.5">
               Simulador de Benchmarks (fio e iozone)
             </h2>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             {/* Tool filter */}
-            <div className="flex items-center gap-1 p-1 rounded-md bg-slate-100 dark:bg-[#090D16] border border-slate-200 dark:border-slate-800">
+            <div className="flex items-center gap-1 p-1 rounded-md bg-[#F8F7F4] dark:bg-[#101720] border border-[#E2DFD7] dark:border-slate-800">
               {(['all', 'fio', 'iozone'] as const).map((t) => (
                 <button
                   key={t}
@@ -228,7 +294,7 @@ export function BenchmarkSimulator({
                   }}
                   className={`px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                     toolFilter === t
-                      ? 'bg-white dark:bg-[#111827] text-blue-700 dark:text-blue-400 shadow-xs'
+                      ? 'bg-white dark:bg-[#0B1215] text-[#0057FF] dark:text-blue-400 shadow-xs'
                       : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                   }`}
                 >
@@ -238,13 +304,13 @@ export function BenchmarkSimulator({
             </div>
 
             {/* Alignment toggle */}
-            <div className="flex items-center gap-1 p-1 rounded-md bg-slate-100 dark:bg-[#090D16] border border-slate-200 dark:border-slate-800">
+            <div className="flex items-center gap-1 p-1 rounded-md bg-[#F8F7F4] dark:bg-[#101720] border border-[#E2DFD7] dark:border-slate-800">
               <button
                 type="button"
                 onClick={() => setAlignedMode(true)}
                 className={`px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                   alignedMode
-                    ? 'bg-white dark:bg-[#111827] text-emerald-700 dark:text-emerald-400 shadow-xs'
+                    ? 'bg-white dark:bg-[#0B1215] text-[#064E3B] dark:text-emerald-400 shadow-xs'
                     : 'text-slate-600 dark:text-slate-400'
                 }`}
               >
@@ -255,7 +321,7 @@ export function BenchmarkSimulator({
                 onClick={() => setAlignedMode(false)}
                 className={`px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                   !alignedMode
-                    ? 'bg-white dark:bg-[#111827] text-rose-700 dark:text-rose-400 shadow-xs'
+                    ? 'bg-white dark:bg-[#0B1215] text-[#9A0002] dark:text-rose-400 shadow-xs'
                     : 'text-slate-600 dark:text-slate-400'
                 }`}
               >
@@ -265,14 +331,96 @@ export function BenchmarkSimulator({
 
             <button
               type="button"
+              onClick={() => setShowFioImporter((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                activeRealFio
+                  ? 'border-[#064E3B] dark:border-emerald-500/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-[#064E3B] dark:text-emerald-300'
+                  : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-[#020D19] text-slate-700 dark:text-slate-200 hover:border-[#0057FF] hover:text-[#0057FF]'
+              }`}
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>{activeRealFio ? 'fio Real activo' : 'Importar fio real'}</span>
+            </button>
+
+            <button
+              type="button"
               onClick={handleRunSimulation}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium transition-colors whitespace-nowrap cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#0057FF] hover:bg-[#0046CC] text-white text-xs font-medium transition-colors whitespace-nowrap cursor-pointer"
             >
               <Play className="w-3.5 h-3.5" />
               <span>{isRunning ? 'Simulando...' : 'Ejecutar perfil'}</span>
             </button>
           </div>
         </div>
+
+        {/* Inline Real fio Importer Drawer */}
+        {showFioImporter && (
+          <div className="p-3.5 rounded-md bg-[#F8F7F4] dark:bg-[#101720] border border-[#E2DFD7] dark:border-slate-800 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-[#0B1215] dark:text-[#F8F7F4]">
+                Contrastar simulación con salida real de fio (JSON o texto CLI)
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInlineFioText(SAMPLE_FIO_OUTPUT);
+                    setRealFio(parseRealFioOutput(SAMPLE_FIO_OUTPUT));
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B1215] text-xs font-medium text-slate-700 dark:text-slate-300 hover:border-[#0057FF] hover:text-[#0057FF] cursor-pointer"
+                >
+                  <ClipboardPaste className="w-3 h-3" />
+                  <span>Cargar ejemplo fio</span>
+                </button>
+                {activeRealFio && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInlineFioText('');
+                      setRealFio(null);
+                    }}
+                    className="text-xs text-[#9A0002] dark:text-rose-400 hover:underline cursor-pointer"
+                  >
+                    Quitar fio real
+                  </button>
+                )}
+              </div>
+            </div>
+            <textarea
+              rows={4}
+              value={inlineFioText}
+              onChange={(e) => {
+                setInlineFioText(e.target.value);
+                setRealFio(parseRealFioOutput(e.target.value));
+              }}
+              placeholder="Pega aquí la salida de fio (read: IOPS=..., BW=...) o fio --output-format=json..."
+              className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-[#020D19] text-[#F8F7F4] p-2.5 text-xs font-mono leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#0057FF]"
+            />
+          </div>
+        )}
+
+        {activeRealFio && (
+          <div className="p-3 rounded-md border border-[#064E3B]/30 dark:border-emerald-900 bg-emerald-50/70 dark:bg-emerald-950/30 flex flex-wrap items-center justify-between gap-2 text-xs text-[#064E3B] dark:text-emerald-200">
+            <span className="font-mono tabular-nums">
+              <strong>fio Real ({activeRealFio.jobName}):</strong> {formatNumber(activeRealFio.totalIops)} IOPS ·{' '}
+              {formatNumber(activeRealFio.totalMBs, 1)} MB/s · p99 {formatNumber(activeRealFio.p99LatencyUs, 1)} μs ·
+              Delta vs 4Kn simulado:{' '}
+              {result.iops4Kn > 0
+                ? `${Math.round(((activeRealFio.totalIops - result.iops4Kn) / result.iops4Kn) * 100)}% IOPS`
+                : '—'}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setInlineFioText('');
+                setRealFio(null);
+              }}
+              className="underline hover:no-underline cursor-pointer"
+            >
+              Ocultar contraste
+            </button>
+          </div>
+        )}
 
         {/* Preset Selector Grid */}
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2">
@@ -288,8 +436,8 @@ export function BenchmarkSimulator({
                 }}
                 className={`text-left p-3 rounded-md border transition-colors cursor-pointer ${
                   active
-                    ? 'border-blue-600 bg-blue-50/70 dark:bg-blue-950/40'
-                    : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
+                    ? 'border-[#0057FF] bg-blue-50/70 dark:bg-blue-950/40'
+                    : 'border-[#E2DFD7] dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
                 }`}
               >
                 <div className="flex items-center justify-between gap-2 text-xs">
@@ -311,7 +459,7 @@ export function BenchmarkSimulator({
 
       {/* 4-column Comparative Metrics Strip */}
       <div
-        className={`p-5 border-b border-slate-200 dark:border-slate-800 transition-opacity duration-200 ${
+        className={`p-5 border-b border-[#E2DFD7] dark:border-slate-800 transition-opacity duration-200 ${
           isRunning ? 'opacity-50' : 'opacity-100'
         }`}
       >
@@ -411,23 +559,26 @@ export function BenchmarkSimulator({
                   <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.22)" vertical={false} />
                   <XAxis
                     dataKey="metric"
-                    tick={{ fontSize: 11, fill: '#64748B', fontFamily: 'JetBrains Mono, monospace' }}
+                    tick={{ fontSize: 11, fill: '#64748B', fontFamily: 'Fira Code, monospace' }}
                   />
                   <YAxis
-                    tick={{ fontSize: 11, fill: '#64748B', fontFamily: 'JetBrains Mono, monospace' }}
+                    tick={{ fontSize: 11, fill: '#64748B', fontFamily: 'Fira Code, monospace' }}
                   />
                   <Tooltip
                     contentStyle={{
-                      backgroundColor: '#0F172A',
-                      borderColor: '#334155',
-                      color: '#F8FAFC',
+                      backgroundColor: '#020D19',
+                      borderColor: '#1E293B',
+                      color: '#F8F7F4',
                       fontSize: '12px',
-                      fontFamily: 'JetBrains Mono, monospace',
+                      fontFamily: 'Fira Code, monospace',
                     }}
                   />
                   <Legend wrapperStyle={{ fontSize: '11px' }} />
-                  <Bar dataKey="v4Kn" name="4Kn (4096 B)" fill="#2563EB" radius={[4, 4, 0, 0]} barSize={42} />
-                  <Bar dataKey="v512e" name="512e (512 B)" fill="#D97706" radius={[4, 4, 0, 0]} barSize={42} />
+                  <Bar dataKey="v4Kn" name="4Kn (4096 B)" fill="#0057FF" radius={[4, 4, 0, 0]} barSize={36} />
+                  <Bar dataKey="v512e" name="512e (512 B)" fill="#D97706" radius={[4, 4, 0, 0]} barSize={36} />
+                  {activeRealFio && metricView !== 'waf' && (
+                    <Bar dataKey="vReal" name="fio Real" fill="#10B981" radius={[4, 4, 0, 0]} barSize={36} />
+                  )}
                 </BarChart>
               </ResponsiveContainer>
             </div>
@@ -447,18 +598,18 @@ export function BenchmarkSimulator({
                   <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.22)" />
                   <XAxis
                     dataKey="label"
-                    tick={{ fontSize: 11, fill: '#64748B', fontFamily: 'JetBrains Mono, monospace' }}
+                    tick={{ fontSize: 11, fill: '#64748B', fontFamily: 'Fira Code, monospace' }}
                   />
                   <YAxis
-                    tick={{ fontSize: 11, fill: '#64748B', fontFamily: 'JetBrains Mono, monospace' }}
+                    tick={{ fontSize: 11, fill: '#64748B', fontFamily: 'Fira Code, monospace' }}
                   />
                   <Tooltip
                     contentStyle={{
-                      backgroundColor: '#0F172A',
-                      borderColor: '#334155',
-                      color: '#F8FAFC',
+                      backgroundColor: '#020D19',
+                      borderColor: '#1E293B',
+                      color: '#F8F7F4',
                       fontSize: '12px',
-                      fontFamily: 'JetBrains Mono, monospace',
+                      fontFamily: 'Fira Code, monospace',
                     }}
                   />
                   <Legend wrapperStyle={{ fontSize: '11px' }} />
@@ -466,7 +617,7 @@ export function BenchmarkSimulator({
                     type="monotone"
                     dataKey="throughput4KnMBs"
                     name="4Kn (MB/s)"
-                    stroke="#2563EB"
+                    stroke="#0057FF"
                     strokeWidth={2.2}
                     dot={{ r: 3.5 }}
                   />
@@ -487,7 +638,7 @@ export function BenchmarkSimulator({
       </div>
 
       {/* Exact Linux CLI Commands & Save to Firestore */}
-      <div className="p-5 space-y-3 bg-slate-50/70 dark:bg-[#0B101C]">
+      <div className="p-5 space-y-3 bg-[#F8F7F4] dark:bg-[#101720]">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
             Comandos reales reproducibles ({activePreset.tool})
@@ -496,7 +647,7 @@ export function BenchmarkSimulator({
             <button
               type="button"
               onClick={handleCopyCli}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#111827] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0B1215] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
             >
               {copiedCli ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
               <span>{copiedCli ? 'Copiado' : 'Copiar comandos'}</span>
@@ -529,7 +680,7 @@ export function BenchmarkSimulator({
           </div>
         )}
 
-        <div className="bg-[#0B1120] text-slate-100 p-4 rounded-md overflow-x-auto">
+        <div className="bg-[#020D19] text-[#F8F7F4] p-4 rounded-md overflow-x-auto border border-slate-800/80">
           <pre className="text-xs font-mono leading-relaxed whitespace-pre">
             <code>{`${result.cliCommand4Kn}\n\n${result.cliCommand512e}`}</code>
           </pre>
@@ -537,14 +688,14 @@ export function BenchmarkSimulator({
 
         {/* Cloud Saved Benchmark Runs (Firestore) */}
         {authUser && savedRuns.length > 0 && (
-          <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+          <div className="pt-3 border-t border-[#E2DFD7] dark:border-slate-800 space-y-2">
             <div className="text-xs font-semibold text-slate-700 dark:text-slate-300">
               Benchmarks guardados en tu cuenta Firestore ({savedRuns.length})
             </div>
-            <div className="overflow-x-auto rounded-md border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827]">
+            <div className="overflow-x-auto rounded-md border border-[#E2DFD7] dark:border-slate-800 bg-white dark:bg-[#0B1215]">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
-                  <tr className="bg-slate-50 dark:bg-[#0B101C] border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
+                  <tr className="bg-[#F8F7F4] dark:bg-[#101720] border-b border-[#E2DFD7] dark:border-slate-800 text-slate-500 dark:text-slate-400">
                     <th className="py-2 px-3">Modelo / Perfil</th>
                     <th className="py-2 px-3 text-right">IOPS 4Kn / 512e</th>
                     <th className="py-2 px-3 text-right">MB/s 4Kn / 512e</th>

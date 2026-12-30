@@ -37,6 +37,9 @@ export interface SsdHardwareProfile {
   nominalCapacityGB: SpecField<number>;
   defaultTotalSectors512: SpecField<string>;
   interfaceSpec: SpecField<string>;
+  optimalIoSizeBytes?: SpecField<number>;
+  npwgSectors?: SpecField<number>;
+  npwaSectors?: SpecField<number>;
   wafExpectation: string;
   warnings: TechnicalWarning[];
   sources: GroundingSource[];

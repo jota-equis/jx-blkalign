@@ -1,5 +1,7 @@
 import 'dotenv/config';
-import express from 'express';
+import http from 'http';
+import zlib from 'zlib';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
@@ -15,27 +17,224 @@ import { clampFiniteInt, sanitizeHttpUrl, stripControlChars } from './src/lib/sa
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const app = express();
-app.use(express.json({ limit: '1mb' }));
-
 const PORT = 3000;
 
-// Shared standard Gemini client (server-side only)
+// =============================================================================
+// Strict Singleton: Gemini Client (one shared instance per active API key)
+// =============================================================================
+let cachedGeminiClient: GoogleGenAI | null = null;
+let cachedGeminiKey = '';
+
 function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.GEMINI_API_KEY?.trim() ?? '';
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY no está configurada en el entorno del servidor.');
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
+  if (!cachedGeminiClient || cachedGeminiKey !== apiKey) {
+    cachedGeminiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
       },
-    },
-  });
+    });
+    cachedGeminiKey = apiKey;
+  }
+  return cachedGeminiClient;
 }
 
+// =============================================================================
+// Strict Singleton: Sliding-Window Rate Limiter (KISS / Menor Potencia)
+// =============================================================================
+class SlidingWindowRateLimiter {
+  private readonly buckets = new Map<string, number[]>();
+
+  isAllowed(key: string, maxRequests: number, windowMs: number): { allowed: boolean; retryAfterSec: number } {
+    const now = Date.now();
+    const cutoff = now - windowMs;
+    const timestamps = (this.buckets.get(key) ?? []).filter((t) => t > cutoff);
+
+    if (timestamps.length >= maxRequests) {
+      const oldest = timestamps[0] ?? now;
+      const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+      this.buckets.set(key, timestamps);
+      return { allowed: false, retryAfterSec };
+    }
+
+    timestamps.push(now);
+    this.buckets.set(key, timestamps);
+
+    // Opportunistic cleanup to keep memory bounded
+    if (this.buckets.size > 500) {
+      for (const [bucketKey, vals] of this.buckets) {
+        if (vals.length === 0 || vals[vals.length - 1] <= cutoff) {
+          this.buckets.delete(bucketKey);
+        }
+      }
+    }
+
+    return { allowed: true, retryAfterSec: 0 };
+  }
+}
+
+const rateLimiter = new SlidingWindowRateLimiter();
+
+// =============================================================================
+// Security & Compression Middleware (Zero External Dependencies)
+// =============================================================================
+function securityHeadersMiddleware(req: Request, res: Response, next: NextFunction): void {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+  // Keep Google OAuth signInWithPopup functional while isolating cross-origin windows
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  // Compatible with AI Studio preview iframe; optional strict standalone header via env
+  res.setHeader(
+    'Content-Security-Policy',
+    "frame-ancestors 'self' https://*.google.com https://*.run.app https://aistudio.google.com"
+  );
+
+  if (process.env.STRICT_FRAME_OPTIONS === 'true') {
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  }
+
+  const forwardedProto = String(req.headers['x-forwarded-proto'] ?? '').toLowerCase();
+  if (req.secure || forwardedProto === 'https') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+
+  next();
+}
+
+function sameOriginAndCsrfGuard(req: Request, res: Response, next: NextFunction): void {
+  const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+
+  if (originHeader) {
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase();
+      if (hostHeader && originHost !== hostHeader) {
+        res.status(403).json({ error: 'Solicitud bloqueada por política CORS same-origin.' });
+        return;
+      }
+      res.setHeader('Access-Control-Allow-Origin', originHeader);
+      res.setHeader('Vary', 'Origin');
+    } catch {
+      res.status(403).json({ error: 'Cabecera Origin inválida.' });
+      return;
+    }
+  }
+
+  if (req.method === 'OPTIONS') {
+    res.setHeader('Access-Control-Allow-Methods', 'POST, GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Requested-With');
+    res.status(204).end();
+    return;
+  }
+
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    const secFetchSite = String(req.headers['sec-fetch-site'] ?? '').toLowerCase();
+    const xRequestedWith = String(req.headers['x-requested-with'] ?? '').trim();
+    if (secFetchSite === 'cross-site' && !xRequestedWith) {
+      res.status(403).json({ error: 'Solicitud bloqueada por protección anti-CSRF.' });
+      return;
+    }
+  }
+
+  next();
+}
+
+function createRateLimitMiddleware(scope: string, maxRequests: number, windowMs: number) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const check = rateLimiter.isAllowed(`${scope}:${clientIp}`, maxRequests, windowMs);
+    if (!check.allowed) {
+      res.setHeader('Retry-After', String(check.retryAfterSec));
+      res.status(429).json({
+        error: `Demasiadas solicitudes consecutivas. Reintenta en ${check.retryAfterSec}s.`,
+      });
+      return;
+    }
+    next();
+  };
+}
+
+function sendCompressedJson(req: Request, res: Response, payload: unknown, statusCode = 200): void {
+  const jsonText = JSON.stringify(payload);
+  const rawBuffer = Buffer.from(jsonText, 'utf8');
+  res.status(statusCode);
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Vary', 'Accept-Encoding, Origin');
+
+  if (rawBuffer.byteLength < 512) {
+    res.end(rawBuffer);
+    return;
+  }
+
+  const acceptEncoding = String(req.headers['accept-encoding'] ?? '').toLowerCase();
+  if (acceptEncoding.includes('br')) {
+    zlib.brotliCompress(
+      rawBuffer,
+      { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } },
+      (err, compressed) => {
+        if (err) {
+          res.end(rawBuffer);
+          return;
+        }
+        res.setHeader('Content-Encoding', 'br');
+        res.end(compressed);
+      }
+    );
+    return;
+  }
+
+  if (acceptEncoding.includes('gzip')) {
+    zlib.gzip(rawBuffer, { level: 6 }, (err, compressed) => {
+      if (err) {
+        res.end(rawBuffer);
+        return;
+      }
+      res.setHeader('Content-Encoding', 'gzip');
+      res.end(compressed);
+    });
+    return;
+  }
+
+  res.end(rawBuffer);
+}
+
+// =============================================================================
+// Resilient AI Retry Helper (Exponential Backoff for transient 429/5xx)
+// =============================================================================
+async function withExponentialBackoff<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+  let attempt = 0;
+  let lastError: unknown;
+  while (attempt <= maxRetries) {
+    try {
+      return await fn();
+    } catch (err: any) {
+      lastError = err;
+      const status = Number(err?.status || err?.code || 0);
+      const isTransient = status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+      if (!isTransient || attempt === maxRetries) {
+        throw err;
+      }
+      const delayMs = 350 * Math.pow(2, attempt) + Math.floor(Math.random() * 150);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      attempt += 1;
+    }
+  }
+  throw lastError;
+}
+
+// =============================================================================
+// Model Normalizers & Domain Helpers (Pure Functions)
+// =============================================================================
 function normalizeStatus(status: unknown): SpecConfidence {
   return status === 'verified' ? 'verified' : 'estimated';
 }
@@ -87,6 +286,47 @@ function extractJsonObject(rawText: string): Record<string, unknown> {
   }
 }
 
+function extractCitationSources(interaction: any): GroundingSource[] {
+  const seenUris = new Set<string>();
+  const sources: GroundingSource[] = [];
+
+  const addSource = (rawUrl: unknown, rawTitle: unknown) => {
+    const safeUri = sanitizeHttpUrl(rawUrl, 512);
+    const safeTitle = stripControlChars(rawTitle, 180);
+    if (safeUri && !seenUris.has(safeUri)) {
+      seenUris.add(safeUri);
+      sources.push({
+        title: safeTitle || safeUri,
+        uri: safeUri,
+      });
+    }
+  };
+
+  for (const step of interaction?.steps ?? []) {
+    if (step?.type === 'model_output' && Array.isArray(step.content)) {
+      for (const block of step.content) {
+        if (block?.type === 'text' && Array.isArray(block.annotations)) {
+          for (const ann of block.annotations) {
+            if (ann?.type === 'url_citation' && ann?.url) {
+              addSource(ann.url, ann.title);
+              if (sources.length >= 12) return sources;
+            }
+          }
+        }
+      }
+    } else if (step?.type === 'google_search_result' && Array.isArray(step.result)) {
+      for (const item of step.result) {
+        if (item?.url) {
+          addSource(item.url, item.title);
+          if (sources.length >= 12) return sources;
+        }
+      }
+    }
+  }
+
+  return sources;
+}
+
 function buildDerivedWarnings(profile: Omit<SsdHardwareProfile, 'warnings'>): TechnicalWarning[] {
   const warnings: TechnicalWarning[] = [];
 
@@ -129,22 +369,37 @@ function buildDerivedWarnings(profile: Omit<SsdHardwareProfile, 'warnings'>): Te
   return warnings;
 }
 
-// -----------------------------------------------------------------------------
-// 1. Endpoint: Web Grounded SSD Specification Lookup
-// -----------------------------------------------------------------------------
-app.post('/api/ssd-lookup', async (req, res) => {
+// =============================================================================
+// Express Application Setup
+// =============================================================================
+const app = express();
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+app.use(securityHeadersMiddleware);
+app.use(express.json({ limit: '512kb' }));
+app.use('/api', sameOriginAndCsrfGuard);
+
+// =============================================================================
+// Controller 1: Web Grounded SSD Specification Lookup (Interactions API)
+// =============================================================================
+app.post('/api/ssd-lookup', createRateLimitMiddleware('ssd-lookup', 20, 60_000), async (req, res) => {
   try {
     const modelQuery = stripControlChars(req.body?.modelQuery, 160);
     const rawCap = req.body?.nominalCapacityGB;
     const parsedCap = rawCap !== undefined && rawCap !== null && rawCap !== '' ? Number(rawCap) : NaN;
-    const userCapacityGB = Number.isFinite(parsedCap) && parsedCap > 0
-      ? clampFiniteInt(parsedCap, 64, 100000, 1000)
-      : undefined;
+    const userCapacityGB =
+      Number.isFinite(parsedCap) && parsedCap > 0
+        ? clampFiniteInt(parsedCap, 64, 100000, 1000)
+        : undefined;
 
     if (!modelQuery || modelQuery.length < 2) {
-      return res.status(400).json({
-        error: 'Introduce un modelo o SKU de SSD NVMe válido (entre 2 y 160 caracteres).',
-      });
+      sendCompressedJson(
+        req,
+        res,
+        { error: 'Introduce un modelo o SKU de SSD NVMe válido (entre 2 y 160 caracteres).' },
+        400
+      );
+      return;
     }
 
     const ai = getGeminiClient();
@@ -179,54 +434,55 @@ Responde EXCLUSIVAMENTE con un único bloque JSON válido (sin texto antes ni de
   "nominalCapacityGB": { "value": 2000, "status": "verified|estimated", "note": "GB decimales o GiB nominales" },
   "defaultTotalSectors512": { "value": "3907029168", "status": "verified|estimated", "note": "sectores LBA de 512 B (IDEMA o real)" },
   "interfaceSpec": { "value": "PCIe 4.0 x4, NVMe 2.0", "status": "verified|estimated", "note": "" },
+  "optimalIoSizeBytes": { "value": 131072, "status": "verified|estimated", "note": "optimal_io_size / NOIOB / NOWS en bytes (o página NAND × planos si no consta en ficha)" },
+  "npwgSectors": { "value": 32, "status": "verified|estimated", "note": "NPWG en LBAs (sobre 4096 B si soporta 4Kn, o sobre 512 B si 512e)" },
+  "npwaSectors": { "value": 32, "status": "verified|estimated", "note": "NPWA en LBAs (sobre 4096 B si soporta 4Kn, o sobre 512 B si 512e)" },
   "wafExpectation": "Resumen técnico en 1-2 frases en español sobre el WAF esperado para esta arquitectura NAND y recomendaciones clave."
 }`;
 
     const userPrompt = `Investiga las especificaciones técnicas reales del SSD NVMe: "${modelQuery}"${
       userCapacityGB ? ` (capacidad indicada por el usuario: ${userCapacityGB} GB)` : ''
     }.
-Busca primero en techpowerup.com/ssd-specs y en el datasheet oficial del fabricante para confirmar controladora, canales, NAND (tipo, fabricante, capas, densidad de die), DRAM, TBW y soporte LBA 4Kn (4096 B). Devuelve únicamente el JSON estructurado.`;
+Busca primero en techpowerup.com/ssd-specs, en el datasheet oficial del fabricante y en volcados técnicos de Linux (nvme id-ns / lsblk -t) para confirmar controladora, canales, NAND (tipo, fabricante, capas, densidad de die), DRAM, TBW, soporte LBA 4Kn (4096 B) y parámetros NVMe de E/S óptima (optimal_io_size, NPWG, NPWA, NOIOB/NOWS). Si optimal_io_size/NPWG/NPWA no están publicados literalmente, estímalos de forma conservadora según la geometría multi-plano (página × planos) marcándolos como "estimated". Devuelve únicamente el JSON estructurado.`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: userPrompt,
-      config: {
-        systemInstruction,
-        tools: [{ googleSearch: {} }],
-      },
-    });
+    const interaction = await withExponentialBackoff(() =>
+      ai.interactions.create({
+        model: 'gemini-helium',
+        input: userPrompt,
+        system_instruction: systemInstruction,
+        tools: [{ type: 'google_search' }],
+        store: false,
+      })
+    );
 
-    const rawText = response.text;
+    const rawText = interaction.output_text;
     if (!rawText) {
-      return res.status(502).json({
-        error: 'El servicio de búsqueda no devolvió resultados para este modelo.',
-      });
+      sendCompressedJson(
+        req,
+        res,
+        { error: 'El servicio de búsqueda no devolvió resultados para este modelo.' },
+        502
+      );
+      return;
     }
 
     let parsed: Record<string, any>;
     try {
       parsed = extractJsonObject(rawText) as Record<string, any>;
     } catch {
-      return res.status(502).json({
-        error: 'La respuesta de búsqueda no contenía un formato estructurado válido. Inténtalo de nuevo.',
-      });
+      sendCompressedJson(
+        req,
+        res,
+        {
+          error:
+            'La respuesta de búsqueda no contenía un formato estructurado válido. Inténtalo de nuevo.',
+        },
+        502
+      );
+      return;
     }
 
-    const rawChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
-    const seenUris = new Set<string>();
-    const sources: GroundingSource[] = [];
-    for (const chunk of rawChunks) {
-      const safeUri = sanitizeHttpUrl(chunk?.web?.uri, 512);
-      const safeTitle = stripControlChars(chunk?.web?.title, 180);
-      if (safeUri && !seenUris.has(safeUri)) {
-        seenUris.add(safeUri);
-        sources.push({
-          title: safeTitle || safeUri,
-          uri: safeUri,
-        });
-      }
-      if (sources.length >= 12) break;
-    }
+    const sources = extractCitationSources(interaction);
 
     const nominalCapacityGB = clampFiniteInt(
       parseNumber(
@@ -242,10 +498,41 @@ Busca primero en techpowerup.com/ssd-specs y en el datasheet oficial del fabrica
     const validSectors512 =
       rawSectorsStr.length >= 8 ? rawSectorsStr : computeIdemaSectors512(nominalCapacityGB);
     const sectorsStatus: SpecConfidence =
-      rawSectorsStr.length >= 8 ? normalizeStatus(parsed.defaultTotalSectors512?.status) : 'estimated';
+      rawSectorsStr.length >= 8
+        ? normalizeStatus(parsed.defaultTotalSectors512?.status)
+        : 'estimated';
 
     const eraseBlockCandidate = parseNumber(parsed.eraseBlockMiB?.value, 8);
     const eraseBlockMiB = eraseBlockCandidate <= 4 ? 4 : eraseBlockCandidate <= 8 ? 8 : 16;
+
+    const resolvedPageSizeKiB = clampFiniteInt(parseNumber(parsed.pageSizeKiB?.value, 16), 4, 64, 16);
+    const resolvedPlanesPerDie = Math.min(
+      8,
+      Math.max(1, Math.round(parseNumber(parsed.planesPerDie?.value, 4)))
+    );
+    const resolvedSupports4Kn = Boolean(parsed.supports4Kn?.value);
+    const fallbackOptIoBytes = resolvedPageSizeKiB * 1024 * resolvedPlanesPerDie;
+    const rawOptIo = parseNumber(parsed.optimalIoSizeBytes?.value, fallbackOptIoBytes);
+    const resolvedOptIoBytes = clampFiniteInt(
+      rawOptIo,
+      4096,
+      16 * 1024 * 1024,
+      fallbackOptIoBytes
+    );
+    const nativeLbaBytes = resolvedSupports4Kn ? 4096 : 512;
+    const fallbackNpwg = Math.max(1, Math.round(resolvedOptIoBytes / nativeLbaBytes));
+    const resolvedNpwg = clampFiniteInt(
+      parseNumber(parsed.npwgSectors?.value, fallbackNpwg),
+      1,
+      65536,
+      fallbackNpwg
+    );
+    const resolvedNpwa = clampFiniteInt(
+      parseNumber(parsed.npwaSectors?.value, resolvedNpwg),
+      1,
+      65536,
+      resolvedNpwg
+    );
 
     const baseProfile: Omit<SsdHardwareProfile, 'warnings'> = {
       modelName:
@@ -283,19 +570,19 @@ Busca primero en techpowerup.com/ssd-specs y en el datasheet oficial del fabrica
         note: parsed.dieDensityGb?.note ? String(parsed.dieDensityGb.note) : undefined,
       },
       supports4Kn: {
-        value: Boolean(parsed.supports4Kn?.value),
+        value: resolvedSupports4Kn,
         status: normalizeStatus(parsed.supports4Kn?.status),
         note: parsed.supports4Kn?.note ? String(parsed.supports4Kn.note) : undefined,
       },
       pageSizeKiB: {
-        value: parseNumber(parsed.pageSizeKiB?.value, 16),
+        value: resolvedPageSizeKiB,
         status: normalizeStatus(parsed.pageSizeKiB?.status),
         note: parsed.pageSizeKiB?.note
           ? String(parsed.pageSizeKiB.note)
           : 'Heurística NAND moderna (16 KiB)',
       },
       planesPerDie: {
-        value: Math.min(8, Math.max(1, Math.round(parseNumber(parsed.planesPerDie?.value, 4)))),
+        value: resolvedPlanesPerDie,
         status: normalizeStatus(parsed.planesPerDie?.status),
         note: parsed.planesPerDie?.note ? String(parsed.planesPerDie.note) : undefined,
       },
@@ -340,6 +627,33 @@ Busca primero en techpowerup.com/ssd-specs y en el datasheet oficial del fabrica
         status: normalizeStatus(parsed.interfaceSpec?.status),
         note: parsed.interfaceSpec?.note ? String(parsed.interfaceSpec.note) : undefined,
       },
+      optimalIoSizeBytes: {
+        value: resolvedOptIoBytes,
+        status: parsed.optimalIoSizeBytes?.value
+          ? normalizeStatus(parsed.optimalIoSizeBytes?.status)
+          : 'estimated',
+        note: parsed.optimalIoSizeBytes?.note
+          ? String(parsed.optimalIoSizeBytes.note)
+          : `Derivado de geometría multi-plano (${resolvedPlanesPerDie} planos × ${resolvedPageSizeKiB} KiB = ${Math.round(fallbackOptIoBytes / 1024)} KiB)`,
+      },
+      npwgSectors: {
+        value: resolvedNpwg,
+        status: parsed.npwgSectors?.value
+          ? normalizeStatus(parsed.npwgSectors?.status)
+          : 'estimated',
+        note: parsed.npwgSectors?.note
+          ? String(parsed.npwgSectors.note)
+          : `Basado en ${resolvedNpwg} LBAs @ ${nativeLbaBytes} B`,
+      },
+      npwaSectors: {
+        value: resolvedNpwa,
+        status: parsed.npwaSectors?.value
+          ? normalizeStatus(parsed.npwaSectors?.status)
+          : 'estimated',
+        note: parsed.npwaSectors?.note
+          ? String(parsed.npwaSectors.note)
+          : `Alineación de escritura (${resolvedNpwa} LBAs @ ${nativeLbaBytes} B)`,
+      },
       wafExpectation:
         typeof parsed.wafExpectation === 'string' && parsed.wafExpectation.trim()
           ? parsed.wafExpectation.trim()
@@ -353,62 +667,88 @@ Busca primero en techpowerup.com/ssd-specs y en el datasheet oficial del fabrica
       warnings: buildDerivedWarnings(baseProfile),
     };
 
-    return res.json({ profile: fullProfile });
+    sendCompressedJson(req, res, { profile: fullProfile });
   } catch (err: any) {
     console.error('Error en /api/ssd-lookup:', err);
     const status = err?.status || err?.code;
     if (status === 403 || status === 400 || String(err?.message).includes('API_KEY')) {
-      return res.status(403).json({
-        error:
-          'No se pudo autenticar con el servicio de búsqueda Gemini. Verifica la clave API en el panel Settings > Secrets.',
-      });
+      sendCompressedJson(
+        req,
+        res,
+        {
+          error:
+            'No se pudo autenticar con el servicio de búsqueda. Verifica la clave API en el panel Settings > Secrets.',
+        },
+        403
+      );
+      return;
     }
     if (status === 429) {
-      return res.status(429).json({
-        error:
-          'Límite de cuota alcanzado temporalmente al consultar especificaciones web. Inténtalo en unos segundos.',
-      });
+      sendCompressedJson(
+        req,
+        res,
+        {
+          error:
+            'Límite de cuota alcanzado temporalmente al consultar especificaciones web. Inténtalo en unos segundos.',
+        },
+        429
+      );
+      return;
     }
-    return res.status(500).json({
-      error: err?.message || 'Error interno al consultar especificaciones del SSD.',
-    });
+    sendCompressedJson(
+      req,
+      res,
+      { error: err?.message || 'Error interno al consultar especificaciones del SSD.' },
+      500
+    );
   }
 });
 
-// -----------------------------------------------------------------------------
-// 2. Endpoint: Multi-Turn Gemini Linux Storage Architect Chatbot
-// -----------------------------------------------------------------------------
-app.post('/api/chat', async (req, res) => {
+// =============================================================================
+// Controller 2: Multi-Turn Linux Storage Architect Chat (Interactions API)
+// =============================================================================
+app.post('/api/chat', createRateLimitMiddleware('chat', 30, 60_000), async (req, res) => {
   try {
     const messages = Array.isArray(req.body?.messages) ? req.body.messages.slice(-40) : [];
-    const contextSummary = stripControlChars(req.body?.contextSummary, 3000);
+    const contextSummary = stripControlChars(req.body?.contextSummary, 3600);
     const fastMode = Boolean(req.body?.fastMode);
 
     if (messages.length === 0) {
-      return res.status(400).json({ error: 'Se requiere al menos un mensaje en la conversación.' });
+      sendCompressedJson(
+        req,
+        res,
+        { error: 'Se requiere al menos un mensaje en la conversación.' },
+        400
+      );
+      return;
     }
 
-    const sanitizedHistory = messages
+    const sanitizedTurns: Array<{ role: 'user' | 'model'; text: string }> = (messages as unknown[])
       .slice(-24)
       .filter(
-        (m: any) =>
-          m &&
-          (m.role === 'user' || m.role === 'model') &&
-          typeof m.text === 'string' &&
-          m.text.trim().length > 0
+        (m: unknown): m is { role: 'user' | 'model'; text: string } =>
+          Boolean(m) &&
+          typeof m === 'object' &&
+          ((m as { role?: unknown }).role === 'user' || (m as { role?: unknown }).role === 'model') &&
+          typeof (m as { text?: unknown }).text === 'string' &&
+          (m as { text: string }).text.trim().length > 0
       )
-      .map((m: any) => ({
-        role: m.role as 'user' | 'model',
-        parts: [{ text: m.text.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').trim().slice(0, 4000) }],
+      .map((m: { role: 'user' | 'model'; text: string }) => ({
+        role: m.role,
+        text: m.text
+          .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+          .trim()
+          .slice(0, 4000),
       }))
-      .filter((m: any) => m.parts[0].text.length > 0);
+      .filter((m: { role: 'user' | 'model'; text: string }) => m.text.length > 0);
 
-    if (sanitizedHistory.length === 0 || sanitizedHistory[sanitizedHistory.length - 1].role !== 'user') {
-      return res.status(400).json({ error: 'El último mensaje debe ser del usuario.' });
+    if (sanitizedTurns.length === 0 || sanitizedTurns[sanitizedTurns.length - 1].role !== 'user') {
+      sendCompressedJson(req, res, { error: 'El último mensaje debe ser del usuario.' }, 400);
+      return;
     }
 
     const ai = getGeminiClient();
-    const modelName = fastMode ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen';
+    const modelName = fastMode ? 'gemini-3.5-flash-lite' : 'gemini-helium';
 
     const systemInstruction = `Eres un Arquitecto Senior de Almacenamiento Linux y Especialista en Hardware NVMe/NAND dentro de la aplicación "NVMe Alignment & Geometry Optimizer".
 Tu rol:
@@ -419,56 +759,96 @@ Tu rol:
 Contexto actual de la configuración abierta en la herramienta del usuario:
 ${contextSummary || 'Sin perfil cargado.'}`;
 
-    const response = await ai.models.generateContent({
-      model: modelName,
-      contents: sanitizedHistory,
-      config: {
-        systemInstruction,
-      },
-    });
+    const interactionInput = sanitizedTurns.map((turn) =>
+      turn.role === 'user'
+        ? {
+            type: 'user_input' as const,
+            content: [{ type: 'text' as const, text: turn.text }],
+          }
+        : {
+            type: 'model_output' as const,
+            content: [{ type: 'text' as const, text: turn.text }],
+          }
+    );
 
-    const reply = response.text?.trim();
+    const interaction = await withExponentialBackoff(() =>
+      ai.interactions.create({
+        model: modelName,
+        input: interactionInput,
+        system_instruction: systemInstruction,
+        store: false,
+      })
+    );
+
+    const reply = interaction.output_text?.trim();
     if (!reply) {
-      return res.status(502).json({ error: 'El asistente no devolvió contenido.' });
+      sendCompressedJson(req, res, { error: 'El asistente no devolvió contenido.' }, 502);
+      return;
     }
 
-    return res.json({ reply, model: modelName });
+    sendCompressedJson(req, res, { reply, model: modelName });
   } catch (err: any) {
     console.error('Error en /api/chat:', err);
     const status = err?.status || err?.code;
     if (status === 403 || status === 400 || String(err?.message).includes('API_KEY')) {
-      return res.status(403).json({
-        error: 'Clave API de Gemini no válida o sin permisos. Revísala en Settings > Secrets.',
-      });
+      sendCompressedJson(
+        req,
+        res,
+        { error: 'Clave API no válida o sin permisos. Revísala en Settings > Secrets.' },
+        403
+      );
+      return;
     }
     if (status === 429) {
-      return res.status(429).json({
-        error: 'Cuota temporal alcanzada. Inténtalo de nuevo en unos segundos.',
-      });
+      sendCompressedJson(
+        req,
+        res,
+        { error: 'Cuota temporal alcanzada. Inténtalo de nuevo en unos segundos.' },
+        429
+      );
+      return;
     }
-    return res.status(500).json({
-      error: err?.message || 'Error al procesar la respuesta del chatbot.',
-    });
+    sendCompressedJson(
+      req,
+      res,
+      { error: err?.message || 'Error al procesar la respuesta del chatbot.' },
+      500
+    );
   }
 });
 
+// =============================================================================
+// Server Bootstrap (Vite Dev Middleware + Production Static Cache)
+// =============================================================================
 async function startServer() {
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
+    app.use(
+      '/assets',
+      express.static(path.join(distPath, 'assets'), {
+        maxAge: '1y',
+        immutable: true,
+      })
+    );
+    app.use(express.static(distPath, { maxAge: '1h' }));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`NVMe Alignment & Geometry Optimizer listening on http://0.0.0.0:${PORT}`);
   });
 }

@@ -2,7 +2,12 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { BookmarkPlus, Check, History, LogOut, MessageSquare, Minimize2, Moon, Sun } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type { NandCellType, OptimizerConfig, SavedOptimization, SsdHardwareProfile } from './types/nvme';
-import { DEFAULT_CONFIG, NVME_PRESETS, type NvmePreset } from './lib/nvmePresets';
+import {
+  DEFAULT_CONFIG,
+  NVME_PRESETS,
+  deriveRecommendedKernelParams,
+  type NvmePreset,
+} from './lib/nvmePresets';
 import { DEFAULT_TUNING_CONFIG } from './lib/filesystemTuning';
 import { calculateNvmeGeometry } from './lib/geometryEngine';
 import {
@@ -41,15 +46,64 @@ import { PartitionMapAndTable } from './components/PartitionMapAndTable';
 import { FilesystemTuningStudio } from './components/FilesystemTuningStudio';
 import { BenchmarkSimulator } from './components/BenchmarkSimulator';
 import { ScriptAndExportCard } from './components/ScriptAndExportCard';
+import { GoogleWorkspaceHub, type WorkspaceHubTab } from './components/GoogleWorkspaceHub';
+import { LiveDiskAuditWorkbench } from './components/LiveDiskAuditWorkbench';
+import { SsdAndConfigComparator } from './components/SsdAndConfigComparator';
+import { MultiDiskRaidPlanner } from './components/MultiDiskRaidPlanner';
 import { GeminiArchitectChat } from './components/GeminiArchitectChat';
 import { AnonymousStatsAside } from './components/AnonymousStatsAside';
 import { HistoryDrawer } from './components/HistoryDrawer';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { GoogleSignInButton } from './components/GoogleSignInButton';
+import { appCache } from './lib/cacheManager';
+import type { ImportedSsdInventoryRow } from './lib/googleSheetsClient';
+import type { ParsedRealFioResult } from './lib/liveAuditParser';
+
+export type KernelParamsOrigin = 'none' | 'nvme_cmd' | 'web_datasheet' | 'manual';
+export type ConsoleView = 'geometry' | 'tuning' | 'audit' | 'raid' | 'provisioning';
+
+const CONSOLE_VIEWS: Array<{ id: ConsoleView; navLabel: string; tabLabel: string; subtitle: string }> = [
+  {
+    id: 'geometry',
+    navLabel: 'Geometría',
+    tabLabel: 'Geometría y GPT',
+    subtitle: 'Ficha NAND, bloques de borrado y tabla exacta de particiones',
+  },
+  {
+    id: 'tuning',
+    navLabel: 'Tuning',
+    tabLabel: 'Tuning y Benchmarks',
+    subtitle: 'Filesystem Linux, capas RAID/LUKS2/LVM y simulador fio/iozone',
+  },
+  {
+    id: 'audit',
+    navLabel: 'Auditoría',
+    tabLabel: 'Auditoría y Comparador',
+    subtitle: 'Análisis lsblk/smart-log/fio real y comparativa lado a lado',
+  },
+  {
+    id: 'raid',
+    navLabel: 'RAID',
+    tabLabel: 'Multi-Disco RAID',
+    subtitle: 'Planificador de servidores multi-NVMe para mdadm y ZFS',
+  },
+  {
+    id: 'provisioning',
+    navLabel: 'Script y Workspace',
+    tabLabel: 'Script y Workspace',
+    subtitle: 'Bash, udev/sysctl, verificación, Google Docs, Sheets y Tasks',
+  },
+];
 
 export default function App() {
   const [config, setConfig] = useState<OptimizerConfig>(DEFAULT_CONFIG);
   const [profile, setProfile] = useState<SsdHardwareProfile>(NVME_PRESETS[0].profile);
+  const [kernelParamsOrigin, setKernelParamsOrigin] = useState<KernelParamsOrigin>('none');
+  const configRef = useRef(config);
+  configRef.current = config;
+  const kernelOriginRef = useRef(kernelParamsOrigin);
+  kernelOriginRef.current = kernelParamsOrigin;
   const [isLookingUp, setIsLookingUp] = useState(false);
   const [lookupError, setLookupError] = useState<string | null>(null);
 
@@ -86,7 +140,14 @@ export default function App() {
   // Chat layout dock state (sidebar by default, can maximize into central main area)
   const [isChatMaximized, setIsChatMaximized] = useState(false);
 
-  // Firebase Auth & Google Drive OAuth state
+  // Themed Console Navigation View & Shared Real fio Import State
+  const [activeView, setActiveView] = useState<ConsoleView>('geometry');
+  const [realFioResult, setRealFioResult] = useState<ParsedRealFioResult | null>(null);
+
+  // Google Workspace Hub active tab state
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceHubTab>('docs');
+
+  // Firebase Auth & Google Workspace OAuth state
   const [authReady, setAuthReady] = useState(false);
   const [googleUser, setGoogleUser] = useState<User | null>(null);
   const [hasDriveToken, setHasDriveToken] = useState(false);
@@ -195,17 +256,79 @@ export default function App() {
     setCloudEntries([]);
   };
 
-  const handleApplyPreset = (preset: NvmePreset) => {
+  const applyProfileToConfig = (
+    prev: OptimizerConfig,
+    targetProfile: SsdHardwareProfile,
+    options: {
+      modelQueryOverride?: string;
+      nominalCapacityOverride?: string;
+      lbaSizeOverride?: 4096 | 512;
+      preserveManualGeometry: boolean;
+      currentKernelOrigin: KernelParamsOrigin;
+    }
+  ): { nextConfig: OptimizerConfig; nextKernelOrigin: KernelParamsOrigin } => {
+    const hasManualSectors = prev.exactTotalSectors.trim().length > 0;
+    const keepGeometry = options.preserveManualGeometry && hasManualSectors;
+
+    const nextLbaSize: 4096 | 512 = keepGeometry
+      ? prev.lbaSize
+      : (options.lbaSizeOverride ?? (targetProfile.supports4Kn.value ? 4096 : 512));
+
+    const nextNominalGB = keepGeometry
+      ? prev.nominalCapacityGB.trim() || String(targetProfile.nominalCapacityGB.value)
+      : (options.nominalCapacityOverride ??
+          (options.preserveManualGeometry && prev.nominalCapacityGB.trim()
+            ? prev.nominalCapacityGB
+            : String(targetProfile.nominalCapacityGB.value)));
+
+    const hasUserKernelParams =
+      (options.currentKernelOrigin === 'nvme_cmd' || options.currentKernelOrigin === 'manual') &&
+      Boolean(
+        prev.optimalIoSizeBytes.trim() || prev.npwgSectors.trim() || prev.npwaSectors.trim()
+      );
+
+    let nextOptIo = prev.optimalIoSizeBytes;
+    let nextNpwg = prev.npwgSectors;
+    let nextNpwa = prev.npwaSectors;
+    let nextKernelOrigin: KernelParamsOrigin = options.currentKernelOrigin;
+
+    if (!hasUserKernelParams) {
+      const derived = deriveRecommendedKernelParams(targetProfile, nextLbaSize);
+      nextOptIo = derived.optimalIoSizeBytes;
+      nextNpwg = derived.npwgSectors;
+      nextNpwa = derived.npwaSectors;
+      nextKernelOrigin = 'web_datasheet';
+    }
+
+    return {
+      nextConfig: {
+        ...prev,
+        modelQuery: options.modelQueryOverride ?? (targetProfile.modelName || prev.modelQuery),
+        nominalCapacityGB: nextNominalGB,
+        exactTotalSectors: keepGeometry ? prev.exactTotalSectors : prev.exactTotalSectors,
+        lbaSize: nextLbaSize,
+        optimalIoSizeBytes: nextOptIo,
+        npwgSectors: nextNpwg,
+        npwaSectors: nextNpwa,
+      },
+      nextKernelOrigin,
+    };
+  };
+
+  const handleApplyPreset = (preset: NvmePreset, fromDropdown = false) => {
     setLookupError(null);
     setCatalogHitNotice(null);
-    const nextConfig: OptimizerConfig = {
-      ...config,
-      modelQuery: preset.modelQuery,
-      nominalCapacityGB: preset.nominalCapacityGB,
-      exactTotalSectors: '',
-      lbaSize: preset.lbaSize,
-    };
+    const prev = configRef.current;
+    const hasManualSectors = prev.exactTotalSectors.trim().length > 0;
+    const { nextConfig, nextKernelOrigin } = applyProfileToConfig(prev, preset.profile, {
+      modelQueryOverride: preset.modelQuery,
+      nominalCapacityOverride: hasManualSectors ? prev.nominalCapacityGB : preset.nominalCapacityGB,
+      lbaSizeOverride: hasManualSectors ? prev.lbaSize : preset.lbaSize,
+      preserveManualGeometry: fromDropdown || hasManualSectors,
+      currentKernelOrigin: kernelOriginRef.current,
+    });
     setConfig(nextConfig);
+    setKernelParamsOrigin(nextKernelOrigin);
     setProfile(preset.profile);
     setLocalAnonCounts(recordLocalAnonAnalysis(preset.profile.modelName));
   };
@@ -213,28 +336,28 @@ export default function App() {
   const handleSelectProfileFromStats = (selectedProfile: SsdHardwareProfile) => {
     setLookupError(null);
     setCatalogHitNotice(null);
-    const nextConfig: OptimizerConfig = {
-      ...config,
-      modelQuery: selectedProfile.modelName,
-      nominalCapacityGB: String(selectedProfile.nominalCapacityGB.value),
-      exactTotalSectors: '',
-      lbaSize: selectedProfile.supports4Kn.value ? 4096 : 512,
-    };
+    const prev = configRef.current;
+    const { nextConfig, nextKernelOrigin } = applyProfileToConfig(prev, selectedProfile, {
+      modelQueryOverride: selectedProfile.modelName,
+      preserveManualGeometry: prev.exactTotalSectors.trim().length > 0,
+      currentKernelOrigin: kernelOriginRef.current,
+    });
     setConfig(nextConfig);
+    setKernelParamsOrigin(nextKernelOrigin);
     setProfile(selectedProfile);
     setLocalAnonCounts(recordLocalAnonAnalysis(selectedProfile.modelName));
   };
 
   const handleSelectCatalogEntry = (entry: CloudSsdCatalogEntry) => {
     setLookupError(null);
-    const nextConfig: OptimizerConfig = {
-      ...config,
-      modelQuery: entry.modelName,
-      nominalCapacityGB: String(entry.profile.nominalCapacityGB.value),
-      exactTotalSectors: '',
-      lbaSize: entry.profile.supports4Kn.value ? 4096 : 512,
-    };
+    const prev = configRef.current;
+    const { nextConfig, nextKernelOrigin } = applyProfileToConfig(prev, entry.profile, {
+      modelQueryOverride: entry.modelName,
+      preserveManualGeometry: true,
+      currentKernelOrigin: kernelOriginRef.current,
+    });
     setConfig(nextConfig);
+    setKernelParamsOrigin(nextKernelOrigin);
     setProfile(entry.profile);
     setCatalogHitNotice('✓ Autocompletado desde la BBDD compartida (consulta previa)');
     setLocalAnonCounts(recordLocalAnonAnalysis(entry.modelName));
@@ -258,12 +381,38 @@ export default function App() {
     setCatalogHitNotice(null);
 
     try {
-      // Check shared Firestore catalog first unless user explicitly requested a fresh web lookup
-      if (!forceWebRefresh) {
-        const targetSlug = slugifySsdId(query);
+      const targetSlug = slugifySsdId(query);
+      const activeProfileSlug = slugifySsdId(profile.modelName);
+      const isSameAsActiveProfile =
+        targetSlug === activeProfileSlug ||
+        activeProfileSlug.startsWith(targetSlug) ||
+        targetSlug.startsWith(activeProfileSlug);
+
+      const ssdCacheKey = `ssd_lookup:${targetSlug}`;
+
+      // Check L1 RAM / L2 gzip-compressed localStorage cache first when switching models
+      if (!forceWebRefresh && !isSameAsActiveProfile) {
+        const cachedProfile = await appCache.get<SsdHardwareProfile>(ssdCacheKey);
+        if (cachedProfile) {
+          setProfile(cachedProfile);
+          const latestConfig = configRef.current;
+          const { nextConfig, nextKernelOrigin } = applyProfileToConfig(latestConfig, cachedProfile, {
+            modelQueryOverride: cachedProfile.modelName || latestConfig.modelQuery,
+            preserveManualGeometry: true,
+            currentKernelOrigin: kernelOriginRef.current,
+          });
+          setConfig(nextConfig);
+          setKernelParamsOrigin(nextKernelOrigin);
+          setCatalogHitNotice('✓ Recuperado al instante desde caché local comprimida');
+          setLocalAnonCounts(recordLocalAnonAnalysis(cachedProfile.modelName));
+          setIsLookingUp(false);
+          return;
+        }
+
         const memoryHit = sharedCatalog.find((e) => e.id === targetSlug);
         const dbHit = memoryHit ?? (await findSsdInSharedCatalogByModel(query));
         if (dbHit) {
+          void appCache.set(ssdCacheKey, dbHit.profile, 24 * 60 * 60 * 1000, true);
           handleSelectCatalogEntry(dbHit);
           if (!memoryHit) {
             setSharedCatalog((prev) => [dbHit, ...prev.filter((e) => e.id !== dbHit.id)]);
@@ -273,12 +422,30 @@ export default function App() {
         }
       }
 
+      // Compute best nominal capacity hint for web lookup (user input or derived from exact sectors)
+      let capacityHint: number | undefined;
+      if (config.nominalCapacityGB.trim()) {
+        const n = Number(config.nominalCapacityGB);
+        if (Number.isFinite(n) && n > 0) capacityHint = n;
+      } else if (config.exactTotalSectors.trim()) {
+        try {
+          const totalBytes = BigInt(config.exactTotalSectors) * BigInt(config.exactSectorsLbaUnit);
+          const derivedGb = Math.round(Number(totalBytes) / 1e9);
+          if (Number.isFinite(derivedGb) && derivedGb > 0) capacityHint = derivedGb;
+        } catch {
+          // ignore
+        }
+      }
+
       const res = await fetch('/api/ssd-lookup', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'NVMeOptimizer',
+        },
         body: JSON.stringify({
           modelQuery: query,
-          nominalCapacityGB: config.nominalCapacityGB ? Number(config.nominalCapacityGB) : undefined,
+          nominalCapacityGB: capacityHint,
         }),
       });
 
@@ -290,13 +457,23 @@ export default function App() {
       const foundProfile = data.profile as SsdHardwareProfile;
       setProfile(foundProfile);
 
-      const nextConfig: OptimizerConfig = {
-        ...config,
-        modelQuery: foundProfile.modelName || config.modelQuery,
-        nominalCapacityGB: config.nominalCapacityGB || String(foundProfile.nominalCapacityGB.value),
-        lbaSize: foundProfile.supports4Kn.value ? 4096 : config.lbaSize,
-      };
+      // Persist fetched datasheet profile into L1 RAM + L2 gzip-compressed localStorage (24h TTL)
+      void appCache.set(ssdCacheKey, foundProfile, 24 * 60 * 60 * 1000, true);
+      if (foundProfile.modelName) {
+        const normalizedKey = `ssd_lookup:${slugifySsdId(foundProfile.modelName)}`;
+        if (normalizedKey !== ssdCacheKey) {
+          void appCache.set(normalizedKey, foundProfile, 24 * 60 * 60 * 1000, true);
+        }
+      }
+
+      const latestConfig = configRef.current;
+      const { nextConfig, nextKernelOrigin } = applyProfileToConfig(latestConfig, foundProfile, {
+        modelQueryOverride: foundProfile.modelName || latestConfig.modelQuery,
+        preserveManualGeometry: true,
+        currentKernelOrigin: kernelOriginRef.current,
+      });
       setConfig(nextConfig);
+      setKernelParamsOrigin(nextKernelOrigin);
       setHistoryEntries(saveHistoryEntry(nextConfig, foundProfile));
       setLocalAnonCounts(recordLocalAnonAnalysis(foundProfile.modelName));
 
@@ -394,56 +571,140 @@ export default function App() {
     }));
   };
 
+  const handleSwitchView = (view: ConsoleView) => {
+    setActiveView(view);
+    requestAnimationFrame(() => {
+      document
+        .getElementById('console-viewport')
+        ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  };
+
+  const handleOpenWorkspaceTab = (tab: WorkspaceHubTab) => {
+    setActiveView('provisioning');
+    setWorkspaceTab(tab);
+    requestAnimationFrame(() => {
+      document
+        .getElementById('workspace-hub')
+        ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  };
+
+  const handleImportFromSheet = (row: ImportedSsdInventoryRow) => {
+    setLookupError(null);
+    setCatalogHitNotice(null);
+
+    const prev = configRef.current;
+    const targetSlug = slugifySsdId(row.modelQuery);
+    const catalogMatch = sharedCatalog.find((e) => e.id === targetSlug);
+    const presetMatch = NVME_PRESETS.find(
+      (p) =>
+        slugifySsdId(p.profile.modelName) === targetSlug ||
+        slugifySsdId(p.modelQuery) === targetSlug
+    );
+    const matchedProfile = catalogMatch?.profile ?? presetMatch?.profile ?? null;
+
+    let nextStack = prev.stack;
+    let nextRaidLevel = prev.raidLevel;
+    if (row.stackSummary) {
+      const upper = row.stackSummary.toUpperCase();
+      const raidMatch = upper.match(/RAID(10|5|1|0)/);
+      if (raidMatch) {
+        nextRaidLevel = raidMatch[1] as OptimizerConfig['raidLevel'];
+      }
+      const hasRaid = upper.includes('RAID');
+      const hasLuks = upper.includes('LUKS');
+      const hasLvm = upper.includes('LVM');
+      nextStack = {
+        gptPure: !hasRaid && !hasLuks && !hasLvm,
+        raidMdadm: hasRaid,
+        luks2: hasLuks,
+        lvm: hasLvm,
+      };
+    }
+
+    const nextLba = row.lbaSize ?? prev.lbaSize;
+    const hasImportedKernelParams = Boolean(
+      row.optimalIoSizeBytes || row.npwgSectors || row.npwaSectors
+    );
+
+    const updatedConfig: OptimizerConfig = {
+      ...prev,
+      modelQuery: row.modelQuery,
+      devicePath: row.devicePath ?? prev.devicePath,
+      nominalCapacityGB:
+        row.nominalCapacityGB ??
+        (matchedProfile ? String(matchedProfile.nominalCapacityGB.value) : prev.nominalCapacityGB),
+      exactTotalSectors: row.exactTotalSectors ?? '',
+      exactSectorsLbaUnit: row.exactTotalSectors ? nextLba : prev.exactSectorsLbaUnit,
+      lbaSize: nextLba,
+      opPercent: row.opPercent ?? prev.opPercent,
+      filesystem: row.filesystem ?? prev.filesystem,
+      stack: nextStack,
+      raidLevel: nextRaidLevel,
+      optimalIoSizeBytes: row.optimalIoSizeBytes ?? prev.optimalIoSizeBytes,
+      npwgSectors: row.npwgSectors ?? prev.npwgSectors,
+      npwaSectors: row.npwaSectors ?? prev.npwaSectors,
+    };
+
+    if (matchedProfile) {
+      setProfile(matchedProfile);
+      if (!hasImportedKernelParams) {
+        const derived = deriveRecommendedKernelParams(matchedProfile, nextLba);
+        updatedConfig.optimalIoSizeBytes = derived.optimalIoSizeBytes;
+        updatedConfig.npwgSectors = derived.npwgSectors;
+        updatedConfig.npwaSectors = derived.npwaSectors;
+        setKernelParamsOrigin('web_datasheet');
+      } else {
+        setKernelParamsOrigin('manual');
+      }
+      setLocalAnonCounts(recordLocalAnonAnalysis(matchedProfile.modelName));
+    } else if (hasImportedKernelParams) {
+      setKernelParamsOrigin('manual');
+    }
+
+    setConfig(updatedConfig);
+  };
+
   const totalHistoryCount = historyEntries.length + cloudEntries.length;
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-[#090D16] text-slate-900 dark:text-slate-100">
+    <div className="min-h-screen flex flex-col bg-[#F8F7F4] dark:bg-[#020D19] text-[#0B1215] dark:text-[#F8F7F4]">
       {/* Strict 3-Zone Top Bar Contract */}
-      <header className="sticky top-0 z-30 bg-white/95 dark:bg-[#0B101C]/95 backdrop-blur-xs border-b border-slate-200 dark:border-slate-800">
+      <header className="sticky top-0 z-30 bg-white/95 dark:bg-[#0B1215]/95 backdrop-blur-xs border-b border-[#E2DFD7] dark:border-slate-800">
         <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-8">
           {/* Zone 1: Single-line brand title */}
-          <a
-            href="#top"
-            className="text-base font-display font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0"
+          <button
+            type="button"
+            onClick={() => handleSwitchView('geometry')}
+            className="text-base font-display font-bold tracking-tight text-[#0B1215] dark:text-[#F8F7F4] whitespace-nowrap shrink-0 cursor-pointer"
           >
             NVMe Alignment &amp; Geometry Optimizer
-          </a>
+          </button>
 
-          {/* Zone 2: 5 concise single-line navigation links */}
+          {/* Zone 2: 5 concise single-line themed view switches */}
           <nav
             aria-label="Navegación principal"
-            className="hidden lg:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-400"
+            className="hidden lg:flex items-center gap-6 text-sm font-medium h-14"
           >
-            <a
-              href="#hardware-specs"
-              className="hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap shrink-0"
-            >
-              Ficha NAND
-            </a>
-            <a
-              href="#filesystem-studio"
-              className="hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap shrink-0"
-            >
-              Filesystem
-            </a>
-            <a
-              href="#benchmarks"
-              className="hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap shrink-0"
-            >
-              Benchmarks
-            </a>
-            <a
-              href="#bash-script"
-              className="hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap shrink-0"
-            >
-              Script
-            </a>
-            <a
-              href="#architect-chat"
-              className="hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap shrink-0"
-            >
-              Asistente
-            </a>
+            {CONSOLE_VIEWS.map((view) => {
+              const active = activeView === view.id;
+              return (
+                <button
+                  key={view.id}
+                  type="button"
+                  onClick={() => handleSwitchView(view.id)}
+                  aria-current={active ? 'page' : undefined}
+                  className={`h-full inline-flex items-center border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    active
+                      ? 'border-[#0057FF] text-[#0057FF] dark:text-blue-400 font-semibold'
+                      : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-[#0B1215] dark:hover:text-[#F8F7F4]'
+                  }`}
+                >
+                  {view.navLabel}
+                </button>
+              );
+            })}
           </nav>
 
           {/* Zone 3: 1 primary action */}
@@ -451,7 +712,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => void handleSaveSnapshot()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#0057FF] hover:bg-[#0046CC] text-white text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               {justSavedSnapshot ? (
                 <>
@@ -469,21 +730,23 @@ export default function App() {
         </div>
       </header>
 
-      {/* Workspace Utility Sub-Bar: Firebase Auth / Firestore Status, History & Theme */}
-      <div id="top" className="border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827]">
+      {/* Workspace Utility Sub-Bar: Firebase Auth / Firestore & Workspace Status, History & Theme */}
+      <div id="top" className="border-b border-[#E2DFD7] dark:border-slate-800 bg-white dark:bg-[#0B1215]">
         <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 dark:text-slate-400">
             {googleUser ? (
               <>
-                <span className="font-medium text-emerald-700 dark:text-emerald-400">
-                  ✓ Cuenta sincronizada (Firestore)
+                <span className="font-medium text-[#064E3B] dark:text-emerald-400">
+                  {hasDriveToken
+                    ? '✓ Cuenta sincronizada (Firestore · Docs · Drive · Sheets · Tasks)'
+                    : '✓ Cuenta sincronizada (Firestore)'}
                 </span>
                 <span aria-hidden="true">·</span>
-                <span className="font-mono text-slate-800 dark:text-slate-200">{googleUser.email}</span>
+                <span className="font-mono text-[#0B1215] dark:text-[#F8F7F4]">{googleUser.email}</span>
                 <button
                   type="button"
                   onClick={() => void handleGlobalSignOut()}
-                  className="inline-flex items-center gap-1 text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1 text-slate-500 hover:text-[#9A0002] dark:hover:text-rose-400 transition-colors cursor-pointer"
                 >
                   <LogOut className="w-3 h-3" />
                   <span>Cerrar sesión</span>
@@ -491,39 +754,26 @@ export default function App() {
               </>
             ) : (
               <>
-                <span>Inicia sesión con Google para sincronizar perfiles, benchmarks y chat en Firestore</span>
-                {authError && <span className="text-rose-600 dark:text-rose-400">{authError}</span>}
+                <span>
+                  Inicia sesión con Google para sincronizar perfiles en Firestore y usar Drive, Sheets y Tasks
+                </span>
+                {authError && <span className="text-[#9A0002] dark:text-rose-400">{authError}</span>}
               </>
             )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
             {!googleUser && (
-              <button
-                type="button"
-                disabled={isSigningIn}
+              <GoogleSignInButton
+                isLoading={isSigningIn}
                 onClick={() => void handleGlobalSignIn()}
-                className="gsi-material-button"
-              >
-                <div className="gsi-material-button-content-wrapper">
-                  <div className="gsi-material-button-icon">
-                    <svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" style={{ display: 'block' }}>
-                      <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
-                      <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
-                      <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
-                      <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
-                      <path fill="none" d="M0 0h48v48H0z" />
-                    </svg>
-                  </div>
-                  <span>{isSigningIn ? 'Conectando...' : 'Sign in with Google'}</span>
-                </div>
-              </button>
+              />
             )}
 
             <button
               type="button"
               onClick={() => setIsHistoryOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-[#F8F7F4] dark:hover:bg-[#101720] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <History className="w-3.5 h-3.5" />
               <span>Historial ({totalHistoryCount})</span>
@@ -535,7 +785,7 @@ export default function App() {
               type="button"
               onClick={toggleTheme}
               aria-label={isDark ? 'Cambiar a modo claro' : 'Cambiar a modo oscuro'}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-[#F8F7F4] dark:hover:bg-[#101720] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               {isDark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
               <span>{isDark ? 'Modo claro' : 'Modo oscuro'}</span>
@@ -544,13 +794,16 @@ export default function App() {
         </div>
       </div>
 
-      {/* Main Asymmetric Split Console */}
+      {/* Main Asymmetric Split Console (Golden Ratio φ: 38.2% sidebar / 61.8% results) */}
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-6">
-        <div className="flex flex-col lg:flex-row items-start gap-6">
+        <div className="flex flex-col lg:flex-row items-start phi-gap">
           {/* Left Control & Parameter Column */}
-          <aside className="w-full lg:w-[400px] xl:w-[420px] shrink-0">
+          <aside className="phi-sidebar">
             <ConfigForm
               config={config}
+              profile={profile}
+              kernelParamsOrigin={kernelParamsOrigin}
+              onKernelParamsOriginChange={setKernelParamsOrigin}
               onChange={(next) => {
                 if (next.modelQuery !== config.modelQuery) {
                   setCatalogHitNotice(null);
@@ -576,11 +829,11 @@ export default function App() {
                       onToggleMaximize={handleToggleMaximizeChat}
                     />
                   ) : (
-                    <div className="bg-white dark:bg-[#111827] border border-blue-500/40 dark:border-blue-500/40 rounded-lg px-4 py-3 flex items-center justify-between gap-3">
+                    <div className="bg-white dark:bg-[#0B1215] border border-[#0057FF]/40 rounded-lg px-4 py-3 flex items-center justify-between gap-3">
                       <div className="flex items-center gap-2 min-w-0">
-                        <MessageSquare className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                        <MessageSquare className="w-4 h-4 text-[#0057FF] dark:text-blue-400 shrink-0" />
                         <div className="min-w-0">
-                          <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                          <div className="text-xs font-semibold text-[#0B1215] dark:text-[#F8F7F4] truncate">
                             Arquitecto Linux Chat
                           </div>
                           <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
@@ -591,7 +844,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => setIsChatMaximized(false)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[#E2DFD7] dark:border-slate-700 text-[11px] font-medium text-[#0B1215] dark:text-[#F8F7F4] hover:border-[#0057FF] hover:text-[#0057FF] dark:hover:text-blue-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         <Minimize2 className="w-3.5 h-3.5" />
                         <span>Devolver</span>
@@ -609,8 +862,56 @@ export default function App() {
             />
           </aside>
 
-          {/* Main Results Viewport */}
-          <div className="flex-1 min-w-0 w-full space-y-6">
+          {/* Main Results Viewport (Themed Tabbed Console to Reduce Scroll & Density) */}
+          <div id="console-viewport" className="flex-1 min-w-0 w-full phi-stack scroll-mt-20">
+            {/* Themed View Switcher Bar + Active SSD Telemetry Strip */}
+            <div className="bg-white dark:bg-[#0B1215] border border-[#E2DFD7] dark:border-slate-800 rounded-lg overflow-hidden">
+              <div className="px-4 py-2.5 border-b border-[#E2DFD7] dark:border-slate-800 bg-[#F8F7F4] dark:bg-[#101720] flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="font-semibold text-[#0B1215] dark:text-[#F8F7F4] truncate">
+                    {profile.modelName}
+                  </span>
+                  <span className="text-slate-400" aria-hidden="true">·</span>
+                  <span className="font-mono tabular-nums text-[#0057FF] dark:text-blue-400">
+                    A={calc.layers.masterAlignmentMiB} MiB
+                  </span>
+                  <span className="text-slate-400" aria-hidden="true">·</span>
+                  <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                    {config.lbaSize === 4096 ? '4Kn' : '512e'} · {config.filesystem.toUpperCase()} · OP {calc.opActualPercent.toFixed(1)}%
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {CONSOLE_VIEWS.find((v) => v.id === activeView)?.subtitle}
+                </div>
+              </div>
+
+              <div
+                role="tablist"
+                aria-label="Vistas temáticas de la consola"
+                className="flex items-stretch overflow-x-auto divide-x divide-[#E2DFD7] dark:divide-slate-800"
+              >
+                {CONSOLE_VIEWS.map((view) => {
+                  const active = activeView === view.id;
+                  return (
+                    <button
+                      key={view.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setActiveView(view.id)}
+                      className={`flex-1 min-w-[130px] px-3.5 py-2.5 text-left transition-colors border-b-2 cursor-pointer ${
+                        active
+                          ? 'border-[#0057FF] bg-blue-50/40 dark:bg-blue-950/20 text-[#0057FF] dark:text-blue-400'
+                          : 'border-transparent text-slate-600 dark:text-slate-400 hover:bg-[#F8F7F4] dark:hover:bg-[#101720] hover:text-[#0B1215] dark:hover:text-[#F8F7F4]'
+                      }`}
+                    >
+                      <div className="text-xs font-semibold whitespace-nowrap">{view.tabLabel}</div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             {isChatMaximized && (
               <GeminiArchitectChat
                 chat={architectChat}
@@ -620,54 +921,113 @@ export default function App() {
               />
             )}
 
-            <HardwareSpecsCard
-              profile={profile}
-              calc={calc}
-              isLoading={isLookingUp}
-              onOverrideEraseBlock={handleOverrideEraseBlock}
-              onOverridePageSize={handleOverridePageSize}
-            />
+            {/* VIEW 1: Geometría y Particiones GPT */}
+            {activeView === 'geometry' && (
+              <>
+                <HardwareSpecsCard
+                  profile={profile}
+                  calc={calc}
+                  isLoading={isLookingUp}
+                  onOverrideEraseBlock={handleOverrideEraseBlock}
+                  onOverridePageSize={handleOverridePageSize}
+                />
 
-            <NandGeometryDiagram profile={profile} calc={calc} />
+                <NandGeometryDiagram profile={profile} calc={calc} />
 
-            <PartitionMapAndTable
-              config={config}
-              profile={profile}
-              calc={calc}
-              onChangeConfig={setConfig}
-            />
+                <PartitionMapAndTable
+                  config={config}
+                  profile={profile}
+                  calc={calc}
+                  onChangeConfig={setConfig}
+                />
+              </>
+            )}
 
-            <FilesystemTuningStudio
-              config={config}
-              profile={profile}
-              calc={calc}
-              onChangeConfig={setConfig}
-            />
+            {/* VIEW 2: Tuning de Filesystem y Benchmarks fio/iozone */}
+            {activeView === 'tuning' && (
+              <>
+                <FilesystemTuningStudio
+                  config={config}
+                  profile={profile}
+                  calc={calc}
+                  onChangeConfig={setConfig}
+                />
 
-            <BenchmarkSimulator
-              config={config}
-              profile={profile}
-              calc={calc}
-              authUser={googleUser}
-            />
+                <BenchmarkSimulator
+                  config={config}
+                  profile={profile}
+                  calc={calc}
+                  authUser={googleUser}
+                  realFioResult={realFioResult}
+                  onRealFioChange={setRealFioResult}
+                />
+              </>
+            )}
 
-            <ScriptAndExportCard
-              config={config}
-              profile={profile}
-              calc={calc}
-              googleUser={googleUser}
-              hasDriveToken={hasDriveToken}
-              onAuthChange={(user, hasToken) => {
-                setGoogleUser(user);
-                setHasDriveToken(hasToken);
-              }}
-            />
+            {/* VIEW 3: Auditoría de Discos Reales (lsblk, smart-log, fio) y Comparador 2 SSDs */}
+            {activeView === 'audit' && (
+              <>
+                <LiveDiskAuditWorkbench
+                  config={config}
+                  profile={profile}
+                  calc={calc}
+                  realFioResult={realFioResult}
+                  onRealFioChange={setRealFioResult}
+                  onJumpToBenchmarks={() => handleSwitchView('tuning')}
+                />
+
+                <SsdAndConfigComparator
+                  configA={config}
+                  profileA={profile}
+                  calcA={calc}
+                  sharedCatalog={sharedCatalog}
+                />
+              </>
+            )}
+
+            {/* VIEW 4: Planificador Multi-Disco para Servidores y Arrays RAID */}
+            {activeView === 'raid' && (
+              <MultiDiskRaidPlanner config={config} profile={profile} calc={calc} />
+            )}
+
+            {/* VIEW 5: Script Bash (udev/sysctl/verificación) y Google Workspace (Docs/Sheets/Tasks) */}
+            {activeView === 'provisioning' && (
+              <>
+                <ScriptAndExportCard
+                  config={config}
+                  profile={profile}
+                  calc={calc}
+                  googleUser={googleUser}
+                  hasDriveToken={hasDriveToken}
+                  onAuthChange={(user, hasToken) => {
+                    setGoogleUser(user);
+                    setHasDriveToken(hasToken);
+                  }}
+                  onOpenWorkspaceTab={handleOpenWorkspaceTab}
+                />
+
+                <GoogleWorkspaceHub
+                  config={config}
+                  profile={profile}
+                  calc={calc}
+                  googleUser={googleUser}
+                  hasDriveToken={hasDriveToken}
+                  activeTab={workspaceTab}
+                  onActiveTabChange={setWorkspaceTab}
+                  onAuthChange={(user, hasToken) => {
+                    setGoogleUser(user);
+                    setHasDriveToken(hasToken);
+                  }}
+                  onImportFromSheet={handleImportFromSheet}
+                />
+              </>
+            )}
           </div>
         </div>
       </main>
 
       {/* Quiet minimal footer */}
-      <footer className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B101C]">
+      <footer className="border-t border-[#E2DFD7] dark:border-slate-800 bg-white dark:bg-[#0B1215]">
         <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
           <span>NVMe Alignment &amp; Geometry Optimizer · Herramienta de ingeniería Linux</span>
           <span>Verifica siempre con nvme id-ns -H y --dry-run antes de formatear un disco en producción.</span>

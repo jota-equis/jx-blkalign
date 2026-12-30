@@ -104,6 +104,21 @@ export const NVME_PRESETS: NvmePreset[] = [
       nominalCapacityGB: { value: 2000, status: 'verified' },
       defaultTotalSectors512: { value: '3907029168', status: 'verified', note: 'Estándar IDEMA 2 TB (512 B)' },
       interfaceSpec: { value: 'PCIe 4.0 x4, NVMe 2.0', status: 'verified' },
+      optimalIoSizeBytes: {
+        value: 65536,
+        status: 'estimated',
+        note: 'Unidad multi-plano V-NAND v8 (4 planos × 16 KiB = 64 KiB; verificar en sysfs/nvme id-ns)',
+      },
+      npwgSectors: {
+        value: 128,
+        status: 'estimated',
+        note: '64 KiB en LBAs de 512 B (16 LBAs si 4Kn)',
+      },
+      npwaSectors: {
+        value: 128,
+        status: 'estimated',
+        note: 'Alineación de escritura multi-plano (64 KiB)',
+      },
       wafExpectation:
         'WAF bajo (~1.1x–1.3x) gracias a caché DRAM dedicada de 2 GB y V-NAND TLC. Alinear a 8 MiB y reservar 10% OP reduce drásticamente la recolección de basura en cargas de servidor.',
       warnings: [
@@ -156,6 +171,21 @@ export const NVME_PRESETS: NvmePreset[] = [
       nominalCapacityGB: { value: 1000, status: 'verified' },
       defaultTotalSectors512: { value: '1953525168', status: 'verified', note: 'Estándar IDEMA 1 TB (512 B)' },
       interfaceSpec: { value: 'PCIe 4.0 x4, NVMe 1.4', status: 'verified' },
+      optimalIoSizeBytes: {
+        value: 65536,
+        status: 'estimated',
+        note: '4 planos × 16 KiB BiCS5 (64 KiB; validar npwg/optimal_io_size en Linux)',
+      },
+      npwgSectors: {
+        value: 16,
+        status: 'estimated',
+        note: '16 LBAs @ 4Kn (64 KiB)',
+      },
+      npwaSectors: {
+        value: 16,
+        status: 'estimated',
+        note: '16 LBAs @ 4Kn (64 KiB)',
+      },
       wafExpectation:
         'Excelente comportamiento en Linux al conmutar a 4Kn nativo (lbaf=1). Con DRAM dedicada y 10% OP, el WAF esperado se mantiene cerca de ~1.1x–1.25x.',
       warnings: [
@@ -201,6 +231,21 @@ export const NVME_PRESETS: NvmePreset[] = [
       nominalCapacityGB: { value: 1000, status: 'verified' },
       defaultTotalSectors512: { value: '1953525168', status: 'verified', note: 'IDEMA 1 TB' },
       interfaceSpec: { value: 'PCIe 4.0 x4, NVMe 1.4', status: 'verified' },
+      optimalIoSizeBytes: {
+        value: 131072,
+        status: 'estimated',
+        note: 'Phison E18 + BiCS5 (128 KiB típicos en escrituras paralelas; verificar con nvme id-ns)',
+      },
+      npwgSectors: {
+        value: 32,
+        status: 'estimated',
+        note: '32 LBAs @ 4Kn (128 KiB)',
+      },
+      npwaSectors: {
+        value: 32,
+        status: 'estimated',
+        note: '32 LBAs @ 4Kn (128 KiB)',
+      },
       wafExpectation:
         'Resistencia nominal moderada (400 TBW), por lo que reducir WAF mediante 4Kn, alineación de 8 MiB y OP estático del 10%–15% aporta un beneficio directo en durabilidad.',
       warnings: [
@@ -242,6 +287,21 @@ export const NVME_PRESETS: NvmePreset[] = [
       nominalCapacityGB: { value: 2000, status: 'verified' },
       defaultTotalSectors512: { value: '3907029168', status: 'verified', note: 'IDEMA 2 TB' },
       interfaceSpec: { value: 'PCIe 4.0 x4, NVMe 1.4', status: 'verified' },
+      optimalIoSizeBytes: {
+        value: 131072,
+        status: 'estimated',
+        note: 'SK hynix Aries 8-ch / 4D V7 (128 KiB recomendados; verificar con nvme id-ns)',
+      },
+      npwgSectors: {
+        value: 32,
+        status: 'estimated',
+        note: '32 LBAs @ 4Kn (128 KiB)',
+      },
+      npwaSectors: {
+        value: 32,
+        status: 'estimated',
+        note: '32 LBAs @ 4Kn (128 KiB)',
+      },
       wafExpectation:
         'Alta eficiencia sostenida con DRAM de 2 GB y soporte 4Kn. Alinear a 16 MiB optimiza escrituras secuenciales y striping en XFS/ZFS.',
       warnings: [
@@ -260,28 +320,129 @@ export const NVME_PRESETS: NvmePreset[] = [
   },
 ];
 
-export interface ParsedNvmeIdNs {
-  nsze?: string;
-  lbaSize?: 4096 | 512;
-  npwg?: string;
-  npwa?: string;
-  optimalIoSize?: string;
-  detectedFields: string[];
+export interface DerivedKernelParams {
+  optimalIoSizeBytes: string;
+  npwgSectors: string;
+  npwaSectors: string;
+  sourceLabel: string;
+  isVerified: boolean;
 }
 
 /**
- * Parses raw output from `nvme id-ns /dev/nvme0n1` (or `-H`) and Linux sysfs queue values.
+ * Derives recommended Linux kernel / NVMe optional I/O parameters from either
+ * web-grounded datasheet fields on the profile or physical NAND geometry
+ * (pageSizeKiB × planesPerDie), scaled to the requested LBA size.
  */
-export function parseNvmeIdNsOutput(rawText: string): ParsedNvmeIdNs {
+export function deriveRecommendedKernelParams(
+  profile: SsdHardwareProfile,
+  lbaSize: 4096 | 512
+): DerivedKernelParams {
+  const pageBytes = Math.max(4, profile.pageSizeKiB.value || 16) * 1024;
+  const planes = Math.max(1, profile.planesPerDie.value || 4);
+  const multiPlaneBytes = pageBytes * planes; // e.g. 16 KiB × 4 = 64 KiB
+
+  const rawOptIo =
+    profile.optimalIoSizeBytes?.value && profile.optimalIoSizeBytes.value >= 4096
+      ? Math.round(profile.optimalIoSizeBytes.value)
+      : multiPlaneBytes;
+
+  // Profile npwg/npwa from web lookup or presets may be stored relative to native LBA (4Kn if supported, else 512B).
+  const profileNativeLba = profile.supports4Kn.value ? 4096 : 512;
+  const scaleFromProfileLba = (val: number): number => {
+    if (profileNativeLba === lbaSize) return Math.max(1, Math.round(val));
+    if (profileNativeLba === 4096 && lbaSize === 512) return Math.max(1, Math.round(val * 8));
+    return Math.max(1, Math.round(val / 8));
+  };
+
+  const npwg =
+    profile.npwgSectors?.value && profile.npwgSectors.value > 0
+      ? scaleFromProfileLba(profile.npwgSectors.value)
+      : Math.max(1, Math.round(rawOptIo / lbaSize));
+
+  const npwa =
+    profile.npwaSectors?.value && profile.npwaSectors.value > 0
+      ? scaleFromProfileLba(profile.npwaSectors.value)
+      : npwg;
+
+  const isVerified =
+    profile.optimalIoSizeBytes?.status === 'verified' ||
+    profile.npwgSectors?.status === 'verified' ||
+    profile.npwaSectors?.status === 'verified';
+
+  const sourceLabel = isVerified
+    ? 'Verificado en ficha técnica / nvme id-ns web'
+    : profile.optimalIoSizeBytes
+      ? `Estimado (${Math.round(rawOptIo / 1024)} KiB · ficha/arquitectura)`
+      : `Derivado NAND (${profile.planesPerDie.value} planos × ${profile.pageSizeKiB.value} KiB = ${Math.round(multiPlaneBytes / 1024)} KiB)`;
+
+  return {
+    optimalIoSizeBytes: String(rawOptIo),
+    npwgSectors: String(npwg),
+    npwaSectors: String(npwa),
+    sourceLabel,
+    isVerified,
+  };
+}
+
+export interface ParsedNvmeIdNs {
+  modelNumber?: string;
+  nsze?: string;
+  derivedCapacityGB?: string;
+  lbaSize?: 4096 | 512;
+  npwg?: string;
+  npwa?: string;
+  npdg?: string;
+  npda?: string;
+  nows?: string;
+  noiob?: string;
+  optimalIoSize?: string;
+  optimalIoDerivedFrom?: string;
+  detectedFields: string[];
+}
+
+function parseHexOrDecInt(raw: string): number | null {
+  const cleaned = raw.trim().replace(/[,_]/g, '');
+  if (!cleaned) return null;
+  const val = cleaned.toLowerCase().startsWith('0x')
+    ? Number.parseInt(cleaned, 16)
+    : Number.parseInt(cleaned, 10);
+  return Number.isFinite(val) && val >= 0 ? val : null;
+}
+
+function isPowerOfTwoMinusOne(n: number): boolean {
+  return n >= 3 && ((n + 1) & n) === 0;
+}
+
+/**
+ * Parses raw output from `nvme id-ns` / `nvme id-ns -H`, `nvme id-ctrl`,
+ * Linux sysfs `/sys/block/nvmeXnY/queue/*`, and `lsblk -t`.
+ */
+export function parseNvmeIdNsOutput(
+  rawText: string,
+  fallbackLbaSize: 4096 | 512 = 4096
+): ParsedNvmeIdNs {
   const result: ParsedNvmeIdNs = { detectedFields: [] };
   if (!rawText.trim()) return result;
 
-  // 1. Parse nsze (hex like 0x1d1c1116 or decimal like 488378646)
-  const nszeMatch = rawText.match(/\bnsze\s*[:=]\s*(0x[0-9a-fA-F]+|\d[\d,_]*)/i);
+  // 0. Optional Model Number (`mn : ...` from `nvme id-ctrl`)
+  const mnMatch = rawText.match(/^\s*mn\s*:\s*(.+)$/im);
+  if (mnMatch) {
+    const cleanedModel = mnMatch[1].trim().replace(/\s+/g, ' ');
+    if (cleanedModel.length >= 3 && cleanedModel.length <= 120) {
+      result.modelNumber = cleanedModel;
+      result.detectedFields.push(`modelo (mn) = ${cleanedModel}`);
+    }
+  }
+
+  // 1. Parse nsze (hex like 0x1d1c1116 or decimal like 488378646), fallback to ncap
+  const nszeMatch =
+    rawText.match(/\bnsze\s*[:=]\s*(0x[0-9a-fA-F]+|\d[\d,_]*)/i) ??
+    rawText.match(/Namespace Size\s*\(nsze\)\s*[:=]\s*(0x[0-9a-fA-F]+|\d[\d,_]*)/i) ??
+    rawText.match(/\bncap\s*[:=]\s*(0x[0-9a-fA-F]+|\d[\d,_]*)/i);
   if (nszeMatch) {
     const rawVal = nszeMatch[1].replace(/[,_]/g, '');
     try {
-      const val = rawVal.toLowerCase().startsWith('0x') ? BigInt(rawVal) : BigInt(rawVal);
+      const val = BigInt(rawVal);
       if (val > 0n) {
         result.nsze = val.toString();
         result.detectedFields.push(`nsze = ${val.toString()} sectores`);
@@ -291,21 +452,25 @@ export function parseNvmeIdNsOutput(rawText: string): ParsedNvmeIdNs {
     }
   }
 
-  // 2. Parse active LBA format: line containing "(in use)" with "ds:12" or "ds:9" or "Data Size: 4096"
-  const inUseLine = rawText
-    .split('\n')
-    .find((line) => /\(in use\)/i.test(line));
+  // 2. Parse active LBA format:
+  // Supports:
+  // - `lbaf  1 : ms:0   lbads:12  rp:0x1 (in use)`
+  // - `lbaf  1 : ms:0   ds:12     rp:0x1 (in use)`
+  // - `LBA Format  1 : Metadata Size: 0   bytes - Data Size: 4096 bytes - Relative Performance: 0x1 Better (in use)`
+  // - sysfs `logical_block_size: 4096` or lsblk `LOG-SEC`
+  const lines = rawText.split(/\r?\n/);
+  const inUseLine = lines.find((line) => /\(in use\)/i.test(line));
   if (inUseLine) {
-    const dsMatch = inUseLine.match(/\bds\s*:\s*(\d+)/i);
-    const dataSizeMatch = inUseLine.match(/Data Size:\s*(\d+)/i);
+    const dsMatch = inUseLine.match(/\b(?:lba)?ds\s*:\s*(\d+)/i);
+    const dataSizeMatch = inUseLine.match(/\bData Size\s*:\s*(\d+)/i);
     if (dsMatch) {
       const ds = Number(dsMatch[1]);
       if (ds === 12) {
         result.lbaSize = 4096;
-        result.detectedFields.push('LBA activo = 4096 B (ds:12)');
+        result.detectedFields.push('LBA activo = 4096 B (lbads:12)');
       } else if (ds === 9) {
         result.lbaSize = 512;
-        result.detectedFields.push('LBA activo = 512 B (ds:9)');
+        result.detectedFields.push('LBA activo = 512 B (lbads:9)');
       }
     } else if (dataSizeMatch) {
       const bytes = Number(dataSizeMatch[1]);
@@ -316,36 +481,182 @@ export function parseNvmeIdNsOutput(rawText: string): ParsedNvmeIdNs {
     }
   }
 
-  // 3. Parse npwg (Namespace Preferred Write Granularity — NVMe spec stores 0-based value, or users report sectors)
-  const npwgMatch = rawText.match(/\bnpwg\s*[:=]\s*(0x[0-9a-fA-F]+|\d+)/i);
-  if (npwgMatch) {
-    const rawVal = npwgMatch[1];
-    const parsed = rawVal.toLowerCase().startsWith('0x') ? parseInt(rawVal, 16) : parseInt(rawVal, 10);
-    if (!Number.isNaN(parsed) && parsed > 0) {
-      result.npwg = String(parsed);
-      result.detectedFields.push(`npwg = ${parsed}`);
+  // Fallback: check sysfs logical_block_size
+  if (!result.lbaSize) {
+    const logSecMatch = rawText.match(/\blogical_block_size\s*[:=]?\s*(512|4096)\b/i);
+    if (logSecMatch) {
+      result.lbaSize = Number(logSecMatch[1]) as 4096 | 512;
+      result.detectedFields.push(`logical_block_size = ${result.lbaSize} B`);
     }
+  }
+
+  const effectiveLba = result.lbaSize ?? fallbackLbaSize;
+
+  // Derive decimal nominal capacity GB from nsze × effectiveLba
+  if (result.nsze && result.lbaSize) {
+    try {
+      const totalBytes = BigInt(result.nsze) * BigInt(result.lbaSize);
+      const gbDecimal = Math.round(Number(totalBytes) / 1e9);
+      if (Number.isFinite(gbDecimal) && gbDecimal >= 16 && gbDecimal <= 100000) {
+        result.derivedCapacityGB = String(gbDecimal);
+        result.detectedFields.push(`capacidad ≈ ${gbDecimal} GB`);
+      }
+    } catch {
+      // ignore overflow
+    }
+  }
+
+  // Detect NVMe nsfeat OPTPerf bit (bit 4 = 0x10) indicating 0-based NPWG/NPWA/NPDG/NPDA/NOWS
+  const nsfeatMatch = rawText.match(/\bnsfeat\s*[:=]\s*(0x[0-9a-fA-F]+|\d+)/i);
+  const nsfeatVal = nsfeatMatch ? parseHexOrDecInt(nsfeatMatch[1]) : null;
+  const hasOptPerfBit =
+    (nsfeatVal !== null && (nsfeatVal & 0x10) !== 0) ||
+    /NPWG,\s*NPWA.*supported/i.test(rawText);
+
+  const normalizeZeroBasedLbaField = (
+    rawVal: number,
+    isHumanReadableLabel: boolean
+  ): { sectors: number; adjustedFromZeroBased: boolean } => {
+    if (rawVal <= 0) return { sectors: 0, adjustedFromZeroBased: false };
+    // Raw `nvme id-ns` reports 0-based values (e.g. 31 => 32 LBAs, 7 => 8 LBAs, 15 => 16 LBAs).
+    // Even if user pasted partial `nvme id-ns` without `nsfeat`, values like 3, 7, 15, 31, 63, 127, 255 are canonical 0-based NVMe values.
+    if (!isHumanReadableLabel && (hasOptPerfBit || isPowerOfTwoMinusOne(rawVal))) {
+      return { sectors: rawVal + 1, adjustedFromZeroBased: true };
+    }
+    return { sectors: rawVal, adjustedFromZeroBased: false };
+  };
+
+  // 3. Parse npwg (Namespace Preferred Write Granularity)
+  const npwgHuman = rawText.match(
+    /Namespace Preferred Write Granularity\s*(?:\(NPWG\))?\s*[:=]\s*(0x[0-9a-fA-F]+|\d+)/i
+  );
+  const npwgShort = rawText.match(/\bnpwg\s*[:=]\s*(0x[0-9a-fA-F]+|\d+)/i);
+  const npwgRaw = npwgHuman ? parseHexOrDecInt(npwgHuman[1]) : npwgShort ? parseHexOrDecInt(npwgShort[1]) : null;
+  if (npwgRaw !== null && npwgRaw > 0) {
+    const { sectors, adjustedFromZeroBased } = normalizeZeroBasedLbaField(npwgRaw, Boolean(npwgHuman));
+    result.npwg = String(sectors);
+    result.detectedFields.push(
+      adjustedFromZeroBased
+        ? `npwg = ${sectors} LBAs (raw 0-based ${npwgRaw} + 1)`
+        : `npwg = ${sectors} LBAs`
+    );
   }
 
   // 4. Parse npwa (Namespace Preferred Write Alignment)
-  const npwaMatch = rawText.match(/\bnpwa\s*[:=]\s*(0x[0-9a-fA-F]+|\d+)/i);
-  if (npwaMatch) {
-    const rawVal = npwaMatch[1];
-    const parsed = rawVal.toLowerCase().startsWith('0x') ? parseInt(rawVal, 16) : parseInt(rawVal, 10);
-    if (!Number.isNaN(parsed) && parsed > 0) {
-      result.npwa = String(parsed);
-      result.detectedFields.push(`npwa = ${parsed}`);
+  const npwaHuman = rawText.match(
+    /Namespace Preferred Write Alignment\s*(?:\(NPWA\))?\s*[:=]\s*(0x[0-9a-fA-F]+|\d+)/i
+  );
+  const npwaShort = rawText.match(/\bnpwa\s*[:=]\s*(0x[0-9a-fA-F]+|\d+)/i);
+  const npwaRaw = npwaHuman ? parseHexOrDecInt(npwaHuman[1]) : npwaShort ? parseHexOrDecInt(npwaShort[1]) : null;
+  if (npwaRaw !== null && npwaRaw > 0) {
+    const { sectors, adjustedFromZeroBased } = normalizeZeroBasedLbaField(npwaRaw, Boolean(npwaHuman));
+    result.npwa = String(sectors);
+    result.detectedFields.push(
+      adjustedFromZeroBased
+        ? `npwa = ${sectors} LBAs (raw 0-based ${npwaRaw} + 1)`
+        : `npwa = ${sectors} LBAs`
+    );
+  }
+
+  // 5. Parse nows (Namespace Optimal Write Size) & noiob (Namespace Optimal I/O Boundary)
+  const nowsHuman = rawText.match(
+    /Namespace Optimal Write Size\s*(?:\(NOWS\))?\s*[:=]\s*(0x[0-9a-fA-F]+|\d+)/i
+  );
+  const nowsShort = rawText.match(/\bnows\s*[:=]\s*(0x[0-9a-fA-F]+|\d+)/i);
+  const nowsRaw = nowsHuman ? parseHexOrDecInt(nowsHuman[1]) : nowsShort ? parseHexOrDecInt(nowsShort[1]) : null;
+  if (nowsRaw !== null && nowsRaw > 0) {
+    const { sectors } = normalizeZeroBasedLbaField(nowsRaw, Boolean(nowsHuman));
+    result.nows = String(sectors);
+    result.detectedFields.push(`nows = ${sectors} LBAs`);
+  }
+
+  const noiobHuman = rawText.match(
+    /Namespace Optimal I\/O Boundary\s*(?:\(NOIOB\))?\s*[:=]\s*(0x[0-9a-fA-F]+|\d+)/i
+  );
+  const noiobShort = rawText.match(/\bnoiob\s*[:=]\s*(0x[0-9a-fA-F]+|\d+)/i);
+  const noiobRaw = noiobHuman ? parseHexOrDecInt(noiobHuman[1]) : noiobShort ? parseHexOrDecInt(noiobShort[1]) : null;
+  if (noiobRaw !== null && noiobRaw > 0) {
+    // NOIOB in NVMe spec is 1-based (0 = not reported)
+    result.noiob = String(noiobRaw);
+    result.detectedFields.push(`noiob = ${noiobRaw} LBAs`);
+  }
+
+  // Optional deallocate hints (informational)
+  const npdgMatch = rawText.match(/\bnpdg\s*[:=]\s*(0x[0-9a-fA-F]+|\d+)/i);
+  if (npdgMatch) {
+    const v = parseHexOrDecInt(npdgMatch[1]);
+    if (v !== null && v > 0) {
+      const { sectors } = normalizeZeroBasedLbaField(v, false);
+      result.npdg = String(sectors);
+    }
+  }
+  const npdaMatch = rawText.match(/\bnpda\s*[:=]\s*(0x[0-9a-fA-F]+|\d+)/i);
+  if (npdaMatch) {
+    const v = parseHexOrDecInt(npdaMatch[1]);
+    if (v !== null && v > 0) {
+      const { sectors } = normalizeZeroBasedLbaField(v, false);
+      result.npda = String(sectors);
     }
   }
 
-  // 5. Parse sysfs optimal_io_size
-  const optIoMatch = rawText.match(/\boptimal_io_size\s*[:=]?\s*(\d+)/i);
+  // 6. Parse sysfs optimal_io_size or lsblk OPT-IO
+  const optIoMatch = rawText.match(/\b(?:optimal_io_size|OPT-IO)\s*[:=]?\s*(\d+)/i);
   if (optIoMatch) {
     const parsed = parseInt(optIoMatch[1], 10);
     if (!Number.isNaN(parsed) && parsed > 0) {
       result.optimalIoSize = String(parsed);
+      result.optimalIoDerivedFrom = 'sysfs / lsblk';
       result.detectedFields.push(`optimal_io_size = ${parsed} B`);
     }
+  }
+
+  // Fallback: parse minimum_io_size / MIN-IO if optimal_io_size wasn't present
+  const minIoMatch = rawText.match(/\b(?:minimum_io_size|MIN-IO)\s*[:=]?\s*(\d+)/i);
+  const minIoBytes = minIoMatch ? parseInt(minIoMatch[1], 10) : 0;
+
+  // 7. If optimal_io_size wasn't explicitly pasted, compute it using Linux kernel NVMe driver precedence:
+  //    nows -> noiob -> npwg -> npwa -> minimum_io_size (> 4096)
+  if (!result.optimalIoSize) {
+    if (result.nows) {
+      const bytes = Number(result.nows) * effectiveLba;
+      if (bytes >= 4096) {
+        result.optimalIoSize = String(bytes);
+        result.optimalIoDerivedFrom = `nows (${result.nows} × ${effectiveLba} B)`;
+        result.detectedFields.push(`optimal_io_size ≈ ${bytes} B (desde nows)`);
+      }
+    } else if (result.noiob) {
+      const bytes = Number(result.noiob) * effectiveLba;
+      if (bytes >= 4096) {
+        result.optimalIoSize = String(bytes);
+        result.optimalIoDerivedFrom = `noiob (${result.noiob} × ${effectiveLba} B)`;
+        result.detectedFields.push(`optimal_io_size ≈ ${bytes} B (desde noiob)`);
+      }
+    } else if (result.npwg) {
+      const bytes = Number(result.npwg) * effectiveLba;
+      if (bytes >= 4096) {
+        result.optimalIoSize = String(bytes);
+        result.optimalIoDerivedFrom = `npwg (${result.npwg} × ${effectiveLba} B)`;
+        result.detectedFields.push(`optimal_io_size ≈ ${bytes} B (desde npwg)`);
+      }
+    } else if (result.npwa) {
+      const bytes = Number(result.npwa) * effectiveLba;
+      if (bytes >= 4096) {
+        result.optimalIoSize = String(bytes);
+        result.optimalIoDerivedFrom = `npwa (${result.npwa} × ${effectiveLba} B)`;
+        result.detectedFields.push(`optimal_io_size ≈ ${bytes} B (desde npwa)`);
+      }
+    } else if (Number.isFinite(minIoBytes) && minIoBytes > 4096) {
+      result.optimalIoSize = String(minIoBytes);
+      result.optimalIoDerivedFrom = 'minimum_io_size';
+      result.detectedFields.push(`optimal_io_size ≈ ${minIoBytes} B (desde minimum_io_size)`);
+    }
+  }
+
+  // If noiob or nows was found and npwg was absent, suggest npwg from noiob/nows too
+  if (!result.npwg && result.nows) {
+    result.npwg = result.nows;
+  } else if (!result.npwg && result.noiob) {
+    result.npwg = result.noiob;
   }
 
   return result;

@@ -90,12 +90,22 @@ export function useArchitectChat(
   }, [authUser?.uid]);
 
   const buildContextSummary = useCallback(() => {
+    const violationsSummary =
+      calc.nandValidation.violations.length > 0
+        ? ` | Hallazgos: ${calc.nandValidation.violations
+            .slice(0, 4)
+            .map((v) => `[${v.severity}] ${v.title}`)
+            .join('; ')}`
+        : '';
+
     return [
       `SSD: ${profile.modelName}`,
       `Controladora: ${profile.controller.value} (${profile.nandChannels.value} canales)`,
       `NAND: ${profile.nandVendor.value} ${profile.nandType.value} ${profile.nandLayers.value}, página ${profile.pageSizeKiB.value} KiB, ${profile.planesPerDie.value} planos, Erase Block ${profile.eraseBlockMiB.value} MiB`,
       `DRAM: ${profile.hasDram.value ? profile.dramSizeMB.value : 'DRAM-less/HMB'} · TBW: ${profile.tbw.value} · 4Kn soportado: ${profile.supports4Kn.value ? 'Sí' : 'No confirmado'}`,
       `Configuración actual: Dispositivo ${config.devicePath}, LBA ${calc.lbaSize} B, Alineación Maestra A=${calc.layers.masterAlignmentMiB} MiB (${calc.layers.masterAlignmentSectors} sectores), OP=${calc.opActualPercent.toFixed(2)}%`,
+      `Parámetros kernel: optimal_io_size=${config.optimalIoSizeBytes || calc.layers.effectiveOptimalIoBytes} B, NPWG=${config.npwgSectors || 'auto'}, NPWA=${config.npwaSectors || 'auto'}`,
+      `Validador NAND: estado=${calc.nandValidation.overallStatus}, críticos=${calc.nandValidation.criticalCount}, avisos=${calc.nandValidation.warningCount}${violationsSummary}`,
       `Filesystem: ${config.filesystem.toUpperCase()}, XFS su=${calc.layers.xfsSuBytes}/sw=${calc.layers.xfsSw}, Ext4 stride=${calc.layers.ext4Stride}/stripe_width=${calc.layers.ext4StripeWidth}, ZFS ashift=${calc.layers.zfsAshift}, LUKS2 --align-payload=${calc.layers.luksPayloadAlignSectors512}, LVM --dataalignment=${calc.layers.lvmDataAlignmentKiB}k`,
     ].join('\n');
   }, [config, profile, calc]);
@@ -123,7 +133,10 @@ export function useArchitectChat(
       try {
         const res = await fetch('/api/chat', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'NVMeOptimizer',
+          },
           body: JSON.stringify({
             messages: nextHistory.map(({ role, text }) => ({ role, text })),
             contextSummary: buildContextSummary(),

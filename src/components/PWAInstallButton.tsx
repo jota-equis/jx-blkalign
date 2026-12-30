@@ -75,7 +75,7 @@ export const PWAInstallButton: React.FC = () => {
         aria-label="Instalar aplicación como PWA o aplicación de escritorio"
         className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
           isInstallable
-            ? 'border-blue-600/30 bg-blue-600 text-white hover:bg-blue-700 dark:border-blue-500/40 dark:bg-blue-500 dark:hover:bg-blue-600'
+            ? 'border-blue-600/30 bg-[#0057FF] text-white hover:bg-[#0046CC] dark:border-blue-500/40 dark:bg-blue-500 dark:hover:bg-[#0057FF]'
             : 'border-slate-300 bg-transparent text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
         }`}
       >
@@ -95,13 +95,13 @@ export const PWAInstallButton: React.FC = () => {
             }
           }}
         >
-          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-700 dark:bg-slate-900">
+          <div className="w-full max-w-md rounded-xl border border-[#E2DFD7] bg-white p-5 shadow-2xl dark:border-slate-700 dark:bg-slate-900">
             <div className="flex items-start justify-between gap-4 border-b border-slate-100 pb-3.5 dark:border-slate-800">
               <div className="flex items-center gap-3">
                 <img
                   src="/pwa-192x192.png"
                   alt="Icono de NVMe Opt"
-                  className="h-10 w-10 rounded-lg border border-slate-200 dark:border-slate-700"
+                  className="h-10 w-10 rounded-lg border border-[#E2DFD7] dark:border-slate-700"
                 />
                 <div>
                   <h2
@@ -153,9 +153,9 @@ export const PWAInstallButton: React.FC = () => {
               )}
 
               {isIOS ? (
-                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-800/60">
+                <div className="rounded-lg border border-[#E2DFD7] bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-800/60">
                   <div className="flex items-center gap-2 font-semibold text-slate-900 dark:text-slate-100">
-                    <Smartphone className="h-4 w-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+                    <Smartphone className="h-4 w-4 text-[#0057FF] dark:text-blue-400" aria-hidden="true" />
                     <span>En iPhone o iPad (Safari)</span>
                   </div>
                   <ol className="mt-2 list-decimal space-y-1.5 pl-4 leading-relaxed">
@@ -171,9 +171,9 @@ export const PWAInstallButton: React.FC = () => {
                   </ol>
                 </div>
               ) : isMacSafari ? (
-                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-800/60">
+                <div className="rounded-lg border border-[#E2DFD7] bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-800/60">
                   <div className="flex items-center gap-2 font-semibold text-slate-900 dark:text-slate-100">
-                    <Monitor className="h-4 w-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+                    <Monitor className="h-4 w-4 text-[#0057FF] dark:text-blue-400" aria-hidden="true" />
                     <span>En macOS (Safari)</span>
                   </div>
                   <ol className="mt-2 list-decimal space-y-1.5 pl-4 leading-relaxed">
@@ -186,9 +186,9 @@ export const PWAInstallButton: React.FC = () => {
                   </ol>
                 </div>
               ) : isFirefox ? (
-                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-800/60">
+                <div className="rounded-lg border border-[#E2DFD7] bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-800/60">
                   <div className="flex items-center gap-2 font-semibold text-slate-900 dark:text-slate-100">
-                    <Monitor className="h-4 w-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+                    <Monitor className="h-4 w-4 text-[#0057FF] dark:text-blue-400" aria-hidden="true" />
                     <span>En Firefox</span>
                   </div>
                   <p className="mt-2 leading-relaxed">
@@ -196,9 +196,9 @@ export const PWAInstallButton: React.FC = () => {
                   </p>
                 </div>
               ) : (
-                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-800/60">
+                <div className="rounded-lg border border-[#E2DFD7] bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-800/60">
                   <div className="flex items-center gap-2 font-semibold text-slate-900 dark:text-slate-100">
-                    <Monitor className="h-4 w-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+                    <Monitor className="h-4 w-4 text-[#0057FF] dark:text-blue-400" aria-hidden="true" />
                     <span>En escritorio (Chrome, Edge o Brave)</span>
                   </div>
                   <ol className="mt-2 list-decimal space-y-1.5 pl-4 leading-relaxed">
@@ -216,7 +216,7 @@ export const PWAInstallButton: React.FC = () => {
               )}
 
               {!isIOS && (
-                <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/30">
+                <div className="rounded-lg border border-[#E2DFD7] bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/30">
                   <div className="flex items-center gap-2 font-medium text-slate-800 dark:text-slate-200">
                     <Smartphone className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" aria-hidden="true" />
                     <span>En móvil</span>

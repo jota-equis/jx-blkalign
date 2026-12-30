@@ -150,9 +150,9 @@ export function NandGeometryDiagram({ profile, calc }: NandGeometryDiagramProps)
   return (
     <section
       id="nand-diagram"
-      className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden"
+      className="bg-white dark:bg-[#0B1215] border border-[#E2DFD7] dark:border-slate-800 rounded-lg overflow-hidden"
     >
-      <div className="p-5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
+      <div className="p-5 border-b border-[#E2DFD7] dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
         <div>
           <p className="text-xs text-slate-500 dark:text-slate-400">
             Visualización física NAND · Recharts
@@ -162,13 +162,13 @@ export function NandGeometryDiagram({ profile, calc }: NandGeometryDiagramProps)
           </h2>
         </div>
 
-        <div className="flex items-center gap-1 p-1 rounded-md bg-slate-100 dark:bg-[#090D16] border border-slate-200 dark:border-slate-800">
+        <div className="flex items-center gap-1 p-1 rounded-md bg-slate-100 dark:bg-[#101720] border border-[#E2DFD7] dark:border-slate-800">
           <button
             type="button"
             onClick={() => setView('hierarchy')}
             className={`px-3 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
               view === 'hierarchy'
-                ? 'bg-white dark:bg-[#111827] text-blue-700 dark:text-blue-400 shadow-xs border border-slate-200 dark:border-slate-700'
+                ? 'bg-white dark:bg-[#0B1215] text-[#0057FF] dark:text-blue-400 shadow-xs border border-[#E2DFD7] dark:border-slate-700'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
             }`}
           >
@@ -179,7 +179,7 @@ export function NandGeometryDiagram({ profile, calc }: NandGeometryDiagramProps)
             onClick={() => setView('channels')}
             className={`px-3 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
               view === 'channels'
-                ? 'bg-white dark:bg-[#111827] text-blue-700 dark:text-blue-400 shadow-xs border border-slate-200 dark:border-slate-700'
+                ? 'bg-white dark:bg-[#0B1215] text-[#0057FF] dark:text-blue-400 shadow-xs border border-[#E2DFD7] dark:border-slate-700'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
             }`}
           >
@@ -189,7 +189,7 @@ export function NandGeometryDiagram({ profile, calc }: NandGeometryDiagramProps)
       </div>
 
       {/* Quantitative ratio summary strip */}
-      <div className="px-5 py-3.5 bg-slate-50/80 dark:bg-[#0B101C] border-b border-slate-200 dark:border-slate-800 grid grid-cols-2 md:grid-cols-4 gap-4 text-xs">
+      <div className="px-5 py-3.5 bg-slate-50/80 dark:bg-[#101720] border-b border-[#E2DFD7] dark:border-slate-800 grid grid-cols-2 md:grid-cols-4 gap-4 text-xs">
         <div>
           <div className="text-slate-500 dark:text-slate-400">LBAs por Página ({pageKiB} KiB)</div>
           <div className="font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
@@ -254,7 +254,7 @@ export function NandGeometryDiagram({ profile, calc }: NandGeometryDiagramProps)
                     if (!active || !payload?.length) return null;
                     const item = payload[0].payload as (typeof hierarchyData)[number];
                     return (
-                      <div className="rounded-md bg-white dark:bg-[#0F172A] border border-slate-200 dark:border-slate-700 p-3 shadow-lg text-xs max-w-xs">
+                      <div className="rounded-md bg-white dark:bg-[#0F172A] border border-[#E2DFD7] dark:border-slate-700 p-3 shadow-lg text-xs max-w-xs">
                         <div className="font-semibold text-slate-900 dark:text-slate-100">
                           {item.name} — <span className="font-mono">{item.displaySize}</span>
                         </div>
@@ -304,7 +304,7 @@ export function NandGeometryDiagram({ profile, calc }: NandGeometryDiagramProps)
                     if (!active || !payload?.length) return null;
                     const row = payload[0].payload as Record<string, number | string>;
                     return (
-                      <div className="rounded-md bg-white dark:bg-[#0F172A] border border-slate-200 dark:border-slate-700 p-3 shadow-lg text-xs">
+                      <div className="rounded-md bg-white dark:bg-[#0F172A] border border-[#E2DFD7] dark:border-slate-700 p-3 shadow-lg text-xs">
                         <div className="font-semibold text-slate-900 dark:text-slate-100 font-mono">
                           {label} · Total {formatNumber(Number(row.channelTotalKiB))} KiB
                         </div>
@@ -333,13 +333,13 @@ export function NandGeometryDiagram({ profile, calc }: NandGeometryDiagramProps)
 
         {/* Interactive Tier Inspector Footer */}
         {view === 'hierarchy' ? (
-          <div className="p-3 rounded-md bg-slate-50 dark:bg-[#0B101C] border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="p-3 rounded-md bg-[#F8F7F4] dark:bg-[#101720] border border-[#E2DFD7] dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
             <div>
               <span className="font-semibold text-slate-900 dark:text-slate-100">
                 {activeTier.name}
               </span>
               <span className="mx-2 text-slate-400">·</span>
-              <span className="font-mono font-semibold text-blue-700 dark:text-blue-400">
+              <span className="font-mono font-semibold text-[#0057FF] dark:text-blue-400">
                 {activeTier.displaySize}
               </span>
               <p className="text-slate-600 dark:text-slate-400 mt-0.5">{activeTier.detail}</p>
