@@ -7,11 +7,42 @@ import { throwGoogleWorkspaceApiError } from './workspaceHttp';
 import { sanitizeLinuxDevicePath, stripControlChars } from './sanitize';
 
 const TASKS_API_BASE = 'https://tasks.googleapis.com/tasks/v1';
+const APP_TASKLISTS_STORAGE_KEY = 'nvme_opt_app_tasklists_v1';
+
+export function getAppOwnedTaskListIds(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(APP_TASKLISTS_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return new Set(Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : []);
+  } catch {
+    return new Set();
+  }
+}
+
+export function registerAppOwnedTaskList(taskListId: string): void {
+  if (!taskListId) return;
+  try {
+    const ids = getAppOwnedTaskListIds();
+    ids.add(taskListId);
+    window.localStorage.setItem(APP_TASKLISTS_STORAGE_KEY, JSON.stringify(Array.from(ids)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function isAppOwnedTaskList(taskListId: string, title?: string): boolean {
+  if (!taskListId) return false;
+  if (getAppOwnedTaskListIds().has(taskListId)) return true;
+  if (!title) return false;
+  return /^(Despliegue NVMe|Aprovisionamiento NVMe|NVMe)/i.test(title.trim());
+}
 
 export interface GoogleTaskList {
   id: string;
   title: string;
   updated?: string;
+  createdByApp?: boolean;
 }
 
 export interface GoogleTaskItem {
@@ -63,11 +94,16 @@ export async function listTaskLists(accessToken: string): Promise<GoogleTaskList
 
   const data = await res.json();
   const items = Array.isArray(data?.items) ? data.items : [];
-  return items.map((item: any) => ({
-    id: String(item.id ?? ''),
-    title: stripControlChars(item.title || 'Sin título', 120),
-    updated: typeof item.updated === 'string' ? item.updated : undefined,
-  }));
+  return items.map((item: any) => {
+    const id = String(item.id ?? '');
+    const title = stripControlChars(item.title || 'Sin título', 120);
+    return {
+      id,
+      title,
+      updated: typeof item.updated === 'string' ? item.updated : undefined,
+      createdByApp: isAppOwnedTaskList(id, title),
+    };
+  });
 }
 
 export async function createTaskList(
@@ -93,10 +129,13 @@ export async function createTaskList(
   }
 
   const item = await res.json();
+  const id = String(item.id ?? '');
+  registerAppOwnedTaskList(id);
   return {
-    id: String(item.id ?? ''),
+    id,
     title: stripControlChars(item.title || cleanTitle, 120),
     updated: typeof item.updated === 'string' ? item.updated : undefined,
+    createdByApp: true,
   };
 }
 

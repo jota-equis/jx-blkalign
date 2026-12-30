@@ -20,9 +20,11 @@ export default defineConfig(() => {
           description:
             'Calcula la alineación física NAND, el particionamiento exacto GPT/LVM/LUKS2/RAID y scripts Bash reproducibles para discos NVMe en Linux.',
           lang: 'es',
-          theme_color: '#0F172A',
-          background_color: '#090D16',
+          theme_color: '#0B1215',
+          background_color: '#020D19',
           display: 'standalone',
+          orientation: 'any',
+          categories: ['utilities', 'productivity', 'developer tools'],
           start_url: '/',
           scope: '/',
           icons: [

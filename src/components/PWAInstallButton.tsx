@@ -11,7 +11,11 @@ import {
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import { copyToClipboard } from '../lib/browserUtils';
 
-export const PWAInstallButton: React.FC = () => {
+interface PWAInstallButtonProps {
+  variant?: 'header' | 'toolbar';
+}
+
+export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ variant = 'toolbar' }) => {
   const {
     isInstallable,
     isInstalled,
@@ -71,16 +75,20 @@ export const PWAInstallButton: React.FC = () => {
       <button
         type="button"
         onClick={handleClick}
-        title="Instalar como aplicación de escritorio o PWA"
+        title="Instalar como aplicación PWA en navegador, móvil o escritorio"
         aria-label="Instalar aplicación como PWA o aplicación de escritorio"
-        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+        className={`inline-flex items-center justify-center gap-1.5 rounded-md border text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+          variant === 'header' ? 'px-2.5 sm:px-3 py-2' : 'px-3 py-1.5'
+        } ${
           isInstallable
-            ? 'border-blue-600/30 bg-[#0057FF] text-white hover:bg-[#0046CC] dark:border-blue-500/40 dark:bg-blue-500 dark:hover:bg-[#0057FF]'
-            : 'border-slate-300 bg-transparent text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
+            ? 'border-[#0057FF] bg-[#0057FF] text-white hover:bg-[#0046CC]'
+            : 'border-[#E2DFD7] dark:border-slate-700 bg-white dark:bg-[#101720] text-[#0B1215] dark:text-[#F8F7F4] hover:border-[#0057FF] hover:text-[#0057FF] dark:hover:text-blue-400'
         }`}
       >
         <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-        <span>Instalar app</span>
+        <span className={variant === 'header' ? 'hidden sm:inline' : ''}>
+          {variant === 'header' ? 'Instalar' : 'Instalar app'}
+        </span>
       </button>
 
       {showGuide && (

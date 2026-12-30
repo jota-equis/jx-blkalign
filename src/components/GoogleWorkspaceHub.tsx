@@ -605,24 +605,28 @@ export function GoogleWorkspaceHub({
 
         {/* Account connection status */}
         <div className="p-3.5 rounded-md bg-[#F8F7F4] dark:bg-[#101720] border border-[#E2DFD7] dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-          <div className="text-xs text-slate-600 dark:text-slate-400">
+          <div className="text-xs text-slate-600 dark:text-slate-400 space-y-0.5">
             {hasDriveToken && googleUser ? (
-              <span>
-                Conectado a Google Workspace como{' '}
-                <span className="font-mono text-[#0B1215] dark:text-[#F8F7F4]">
-                  {googleUser.email}
-                </span>{' '}
-                · Drive, Sheets y Tasks activos.
-              </span>
+              <>
+                <div>
+                  Conectado a Google Workspace como{' '}
+                  <span className="font-mono text-[#0B1215] dark:text-[#F8F7F4]">
+                    {googleUser.email}
+                  </span>{' '}
+                  · Permisos reducidos activos.
+                </div>
+                <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                  Drive/Docs/Sheets: <span className="text-[#064E3B] dark:text-emerald-400">drive.file</span> (solo archivos creados/abiertos por esta app) · Tasks: modificación limitada a listas propias.
+                </div>
+              </>
             ) : googleUser ? (
               <span>
-                Sesión de Firebase activa ({googleUser.email}), pero el token de Google Sheets y
-                Tasks requiere autorización. Pulsa «Sign in with Google» para habilitarlo.
+                Sesión de Firebase activa ({googleUser.email}), pero el token con permisos reducidos
+                de Drive/Sheets/Tasks requiere autorización. Pulsa «Sign in with Google» para habilitarlo.
               </span>
             ) : (
               <span>
-                Conecta tu cuenta de Google para exportar/importar inventarios en Google Sheets y
-                gestionar checklists de despliegue en Google Tasks.
+                Conecta tu cuenta de Google con permisos mínimos (<code className="font-mono">drive.file</code> y <code className="font-mono">tasks</code>) para gestionar únicamente los archivos creados por esta app y checklists de despliegue.
               </span>
             )}
           </div>

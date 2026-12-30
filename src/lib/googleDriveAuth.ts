@@ -7,14 +7,12 @@ import {
 import { auth, clearUserProfileSyncCache, ensureUserProfile } from './firebaseClient';
 import { sanitizeHttpUrl } from './sanitize';
 
+// Least-privilege OAuth scopes:
+// - drive.file: ONLY files created or explicitly opened by this app (PDF, Docs, Sheets).
+// - tasks: minimum scope offered by Google Tasks API to create/manage deployment checklists.
 export const SCOPES = [
-  'https://www.googleapis.com/auth/drive',
   'https://www.googleapis.com/auth/drive.file',
-  'https://www.googleapis.com/auth/drive.readonly',
-  'https://www.googleapis.com/auth/spreadsheets',
-  'https://www.googleapis.com/auth/spreadsheets.readonly',
   'https://www.googleapis.com/auth/tasks',
-  'https://www.googleapis.com/auth/tasks.readonly',
 ];
 
 function buildGoogleProvider(forceConsent = false): GoogleAuthProvider {
@@ -120,6 +118,9 @@ export async function uploadPdfToGoogleDrive(
     name: safeName,
     mimeType: 'application/pdf',
     description: 'NVMe Alignment & Geometry Optimizer — Ficha técnica y cheat sheet Linux',
+    appProperties: {
+      createdByApp: 'nvme-optimizer',
+    },
   };
 
   const form = new FormData();
@@ -170,6 +171,9 @@ export async function createGoogleDocCheatSheet(
     name: cleanTitle,
     mimeType: 'application/vnd.google-apps.document',
     description: 'NVMe Alignment & Geometry Optimizer — Cheat Sheet técnico Linux',
+    appProperties: {
+      createdByApp: 'nvme-optimizer',
+    },
   };
 
   const form = new FormData();

@@ -672,12 +672,12 @@ export default function App() {
     <div className="min-h-screen flex flex-col bg-[#F8F7F4] dark:bg-[#020D19] text-[#0B1215] dark:text-[#F8F7F4]">
       {/* Strict 3-Zone Top Bar Contract */}
       <header className="sticky top-0 z-30 bg-white/95 dark:bg-[#0B1215]/95 backdrop-blur-xs border-b border-[#E2DFD7] dark:border-slate-800">
-        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-8">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3 sm:gap-6">
           {/* Zone 1: Single-line brand title */}
           <button
             type="button"
             onClick={() => handleSwitchView('geometry')}
-            className="text-base font-display font-bold tracking-tight text-[#0B1215] dark:text-[#F8F7F4] whitespace-nowrap shrink-0 cursor-pointer"
+            className="text-sm sm:text-base font-display font-bold tracking-tight text-[#0B1215] dark:text-[#F8F7F4] whitespace-nowrap truncate min-w-0 cursor-pointer"
           >
             NVMe Alignment &amp; Geometry Optimizer
           </button>
@@ -707,22 +707,24 @@ export default function App() {
             })}
           </nav>
 
-          {/* Zone 3: 1 primary action */}
-          <div className="shrink-0">
+          {/* Zone 3: Install PWA + Primary action */}
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton variant="header" />
             <button
               type="button"
               onClick={() => void handleSaveSnapshot()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#0057FF] hover:bg-[#0046CC] text-white text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-md bg-[#0057FF] hover:bg-[#0046CC] text-white text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               {justSavedSnapshot ? (
                 <>
                   <Check className="w-3.5 h-3.5" />
-                  <span>{googleUser ? 'Guardado en nube' : 'Guardado'}</span>
+                  <span className="hidden sm:inline">{googleUser ? 'Guardado en nube' : 'Guardado'}</span>
                 </>
               ) : (
                 <>
                   <BookmarkPlus className="w-3.5 h-3.5" />
-                  <span>Guardar perfil</span>
+                  <span className="hidden sm:inline">Guardar perfil</span>
+                  <span className="sm:hidden">Guardar</span>
                 </>
               )}
             </button>
@@ -778,8 +780,6 @@ export default function App() {
               <History className="w-3.5 h-3.5" />
               <span>Historial ({totalHistoryCount})</span>
             </button>
-
-            <PWAInstallButton />
 
             <button
               type="button"

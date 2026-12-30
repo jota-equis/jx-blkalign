@@ -96,6 +96,8 @@ export async function listUserSpreadsheets(
     q += ` and name contains '${escapedQuery}'`;
   }
 
+  // With least-privilege scope `drive.file`, Drive API automatically returns ONLY
+  // spreadsheets created by or explicitly authorized for this application.
   const params = new URLSearchParams({
     q,
     orderBy: 'modifiedTime desc',

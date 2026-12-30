@@ -408,7 +408,7 @@ export function TasksWorkspacePanel({
                   ) : (
                     taskLists.map((list) => (
                       <option key={list.id} value={list.id}>
-                        {list.title}
+                        {list.title}{list.createdByApp ? '' : ' (solo lectura)'}
                       </option>
                     ))
                   )}
@@ -550,6 +550,12 @@ export function TasksWorkspacePanel({
               </div>
             </div>
 
+            {activeTaskList && !activeTaskList.createdByApp && (
+              <div className="p-2.5 rounded-md border border-[#E2DFD7] dark:border-slate-800 bg-[#F8F7F4] dark:bg-[#101720] text-[11px] text-slate-600 dark:text-slate-400">
+                Lista externa en modo <strong className="text-[#0B1215] dark:text-[#F8F7F4]">solo lectura</strong>: por seguridad, solo se permite modificar o eliminar tareas dentro de listas creadas por esta aplicación.
+              </div>
+            )}
+
             {isLoadingTaskLists || isLoadingTasks ? (
               <div className="space-y-2 py-2" aria-busy="true">
                 <div className="h-11 rounded bg-slate-100 dark:bg-slate-800 animate-pulse" />
@@ -577,13 +583,15 @@ export function TasksWorkspacePanel({
               <ul className="divide-y divide-[#E2DFD7] dark:divide-slate-800 border-t border-[#E2DFD7] dark:border-slate-800">
                 {filteredTasks.map((task) => {
                   const isDone = task.status === 'completed';
+                  const canMutate = Boolean(activeTaskList?.createdByApp);
                   return (
                     <li key={task.id} className="py-3 flex items-start justify-between gap-3 group">
                       <div className="flex items-start gap-2.5 min-w-0 flex-1">
                         <button
                           type="button"
+                          disabled={!canMutate}
                           onClick={() => {
-                            if (!activeTaskList) return;
+                            if (!activeTaskList || !canMutate) return;
                             onRequestAction({
                               type: 'toggle-task',
                               taskListId: activeTaskList.id,
@@ -597,7 +605,14 @@ export function TasksWorkspacePanel({
                               ? `Marcar "${task.title}" como pendiente`
                               : `Marcar "${task.title}" como completada`
                           }
-                          className="mt-0.5 text-slate-400 hover:text-[#0057FF] dark:hover:text-blue-400 transition-colors cursor-pointer shrink-0"
+                          title={
+                            canMutate
+                              ? isDone
+                                ? 'Marcar como pendiente'
+                                : 'Marcar como completada'
+                              : 'Solo lectura (lista externa)'
+                          }
+                          className="mt-0.5 text-slate-400 hover:text-[#0057FF] dark:hover:text-blue-400 disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer shrink-0"
                         >
                           {isDone ? (
                             <CheckCircle2 className="w-4 h-4 text-[#064E3B] dark:text-emerald-400" />
@@ -631,22 +646,24 @@ export function TasksWorkspacePanel({
                         </div>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (!activeTaskList) return;
-                          onRequestAction({
-                            type: 'delete-task',
-                            taskListId: activeTaskList.id,
-                            taskListTitle: activeTaskList.title,
-                            task,
-                          });
-                        }}
-                        aria-label={`Eliminar tarea "${task.title}"`}
-                        className="p-1.5 rounded text-slate-400 hover:text-[#9A0002] dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer shrink-0"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {canMutate && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!activeTaskList) return;
+                            onRequestAction({
+                              type: 'delete-task',
+                              taskListId: activeTaskList.id,
+                              taskListTitle: activeTaskList.title,
+                              task,
+                            });
+                          }}
+                          aria-label={`Eliminar tarea "${task.title}"`}
+                          className="p-1.5 rounded text-slate-400 hover:text-[#9A0002] dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </li>
                   );
                 })}
